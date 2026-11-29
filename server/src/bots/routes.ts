@@ -1,4 +1,5 @@
 import { requestOutboundCall } from './outboundCalls.js';
+import { botCalls, MAX_DND_MINUTES } from './botCalls.js';
 import { proposalDiagnostics } from './proposalDiagnostics.js';
 import { mergeAuthorizationRoutes, mergeIO } from './mergeAuthorizationRoutes.js';
 import { mergeAuthorization, type MergeIO } from './mergeAuthorization.js';
@@ -30,6 +31,13 @@ export function createBotsRouter(ctx: AppContext, deps: { evidenceFetchers?: Evi
   const router = express.Router();
   router.post('/outbound-calls', (req,res)=> {
     void requestOutboundCall(ctx,req.user!,req.agentConversationId,req.body).then(result=>res.json(result)).catch(()=>res.status(409).json({error:'Call request refused. Check original Archer scope, owner phone policy, calling hours and prior reservations; do not retry an unknown call.'}));
+  });
+  // Timed do not disturb for this chat's own human, set only when that person tells the bot to.
+  router.post('/call-pause', (req, res) => {
+    const body = z.object({ minutes: z.number().int().min(0).max(MAX_DND_MINUTES) }).strict().safeParse(req.body);
+    if (!body.success) { res.status(400).json({ error: `minutes must be a whole number from 0 (resume calls now) to ${MAX_DND_MINUTES}.` }); return; }
+    const settings = botCalls(ctx, req.user!).update({ dndMinutes: body.data.minutes });
+    res.json({ paused_until: settings.dndUntil, do_not_disturb_switch: settings.dnd, calls_paused: settings.dnd || !!settings.dndUntil });
   });
   const s = createBotService(ctx.db);
   const teams = createTeamService(ctx.db);

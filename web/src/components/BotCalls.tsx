@@ -8,7 +8,7 @@ import { useLiveVoice } from './VoiceProvider';
 import { ArcherCallSettings } from './ArcherCallSettings';
 
 export type BotCallRing = { decisionId: string; conversationId: string; botName: string; question: string; remainingMs: number };
-type Settings = { dnd: boolean; windowStart: string; windowEnd: string; timezone: string; bots: { conversationId: string; name: string; enabled: boolean }[];
+type Settings = { dnd: boolean; dndUntil: string | null; windowStart: string; windowEnd: string; timezone: string; bots: { conversationId: string; name: string; enabled: boolean }[];
   phone: string | null; phoneEnabled: boolean; phoneAvailable: boolean };
 const POLL_MS = 4000;
 const post = <T,>(path: string, body: unknown) => requestJson<T>(`/api/bot-calls/${path}`, { method: 'POST', body: JSON.stringify(body) });
@@ -157,6 +157,19 @@ export function BotCallRing({ enabled }: { enabled: boolean }) {
   </section>;
 }
 
+/** Minutes from now until the next given hour, Eastern time (calling hours are Eastern too). Never zero. */
+export function minutesUntilEastern(hour: number, now = new Date()) {
+  const [h = 0, m = 0] = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now).split(':').map(Number);
+  const left = (hour * 60 - (h * 60 + m) + 1440) % 1440;
+  return left || 1440;
+}
+/** "3:42 PM", or "Mon 8:00 AM" when the pause ends on a later day. */
+export function pausedUntilLabel(iso: string, now = new Date()) {
+  const at = new Date(iso);
+  const day = (d: Date) => d.toLocaleDateString('en-US', { timeZone: 'America/New_York' });
+  return at.toLocaleString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit', ...(day(at) === day(now) ? {} : { weekday: 'short' }) });
+}
+
 /** Who may ring you, and when. Personal settings: they change nobody else's calls and no bot's access. */
 export function BotCallSettings() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -175,6 +188,13 @@ export function BotCallSettings() {
     catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   };
+  const until = settings?.dndUntil ?? null;
+  useEffect(() => {
+    // When a timed pause runs out, show the pause buttons again without a reload.
+    if (!until) return;
+    const t = setTimeout(() => setSettings(s => s && s.dndUntil === until ? { ...s, dndUntil: null } : s), Math.max(0, Math.min(new Date(until).getTime() - Date.now(), 2 ** 31 - 1)));
+    return () => clearTimeout(t);
+  }, [until]);
   if (!settings) return <p role={error ? 'alert' : 'status'} className="border-b p-3 text-sm text-muted-foreground">{error || 'Loading call settings…'}</p>;
   const time = 'min-h-11 rounded-md border bg-background px-2 text-base';
   return <div className="max-h-[60%] space-y-3 overflow-y-auto border-b p-3 text-base sm:text-sm">
@@ -183,6 +203,17 @@ export function BotCallSettings() {
       <div><p className="font-medium">Do not disturb</p><p className="text-muted-foreground">No bot rings you. Questions still line up here.</p></div>
       <Switch checked={settings.dnd} disabled={busy} aria-label="Do not disturb" onCheckedChange={() => void save({ dnd: !settings.dnd })} />
     </div>
+    {!settings.dnd && (settings.dndUntil
+      ? <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3">
+          <p role="status">Paused until {pausedUntilLabel(settings.dndUntil)}</p>
+          <Button type="button" variant="outline" className="min-h-11" disabled={busy} onClick={() => void save({ dndMinutes: 0 })}>Resume calls</Button>
+        </div>
+      : <div className="flex flex-wrap items-center gap-2">
+          <span className="text-muted-foreground">Pause for</span>
+          <Button type="button" variant="outline" className="min-h-11" disabled={busy} onClick={() => void save({ dndMinutes: 60 })}>1 hour</Button>
+          <Button type="button" variant="outline" className="min-h-11" disabled={busy} onClick={() => void save({ dndMinutes: 120 })}>2 hours</Button>
+          <Button type="button" variant="outline" className="min-h-11" disabled={busy} onClick={() => void save({ dndMinutes: minutesUntilEastern(8) })}>Until 8 AM</Button>
+        </div>)}
     <div className="flex flex-wrap items-center gap-2">
       <label className="flex items-center gap-2">Call me from<input type="time" name="call-window-start" className={time} value={settings.windowStart} disabled={busy} onChange={e => { if (e.target.value) void save({ windowStart: e.target.value }); }} /></label>
       <label className="flex items-center gap-2">to<input type="time" name="call-window-end" className={time} value={settings.windowEnd} disabled={busy} onChange={e => { if (e.target.value) void save({ windowEnd: e.target.value }); }} /></label>

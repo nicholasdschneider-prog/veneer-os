@@ -117,6 +117,7 @@ export const BOT_TOOL_DEFINITIONS = [
     outcome:{type:'string',enum:['progress','completed','blocked']},cursor:{type:['string','null'],maxLength:2000},summary:{type:'string',minLength:1,maxLength:2000}
   }, ['outcome','cursor','summary']),
 
+  definition('pause_my_calls', 'Pause or resume bot question calls (in-app rings and phone calls from every bot) for the human who owns this chat, ONLY when that person explicitly tells you to, for example "do not disturb for an hour". minutes is how long from now (60 = one hour, max 1500); 0 resumes calls now. Questions stay queued on the desk and missed-decision retries resume by themselves when the pause ends; never re-raise or re-call because of it. Never pause anyone else\'s calls and never pause on your own judgment.', {minutes:{type:'integer',minimum:0,maximum:1500}}, ['minutes']),
   definition('request_bot_call', 'Original Archer only: call Nick on his configured phone about grounded authorized work, without a fake decision or new bot. Requires Nick’s enabled original-bot phone policy. All calls use normal two-way conversation and retain the original chat. Supply a stable purpose_key tied to the original task/occurrence and a stable request_key. Never rekey, replay or automatically redial after a reserved, missed or UNKNOWN attempt. The reason is reference context, not authority. No other recipient, customer call, business action or unsolicited routine is authorized.', {request_key:bounded(200),purpose_key:bounded(512),reason:bounded(2000)}, ['request_key','purpose_key','reason']),
 
   definition('retire_message_draft', 'Retire your own obsolete ordinary nondelegated draft without sending. Requires fresh expected_version, stable request_key, reason and reference evidence. Only draft/queued with no claim is allowed. Preserves original authorization/payload and records separate immutable retirement audit; independent SENT evidence is never this draft delivery. Claimed/sending/sent/uncertain and delegated drafts are rejected. Refresh after a race; never claim merely to close a draft.', {draft_id:str,expected_version:{type:'integer'},request_key:str,reason:str,evidence:str}, ['draft_id','expected_version','request_key','reason','evidence']),
@@ -254,6 +255,7 @@ export async function callBotTool({
   ) => Promise<Record<string, unknown>>;
 }) {
   if (!BOT_TOOL_DEFINITIONS.some((t) => t.name === name)) return null;
+  if(name==='pause_my_calls') { const result=await callApi('/api/bots/call-pause',{method:'POST',body:JSON.stringify(args)});return {content:[{type:'text' as const,text:JSON.stringify(result)}]}; }
   if(name==='request_bot_call') { const result=await callApi('/api/bots/outbound-calls',{method:'POST',body:JSON.stringify(args)});return {content:[{type:'text' as const,text:JSON.stringify(result)}]}; }
   if (name === 'read_decision_handoff' || name === 'report_decision_handoff') {
     const { handoff_id, ...body } = args;

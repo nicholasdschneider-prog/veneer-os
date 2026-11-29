@@ -5,7 +5,7 @@ import type { UserRow } from '../db/db.js';
 import { VoiceWorkspace } from '../voice/workspace.js';
 import { phoneConfigured } from '../voice/phone.js';
 import { phoneBusy, reservePhone, releaseUnstartedPhone } from '../voice/phoneReservation.js';
-import { inCallWindow, PHONE_CALLS_PER_HOUR } from './botCalls.js';
+import { dndActive, inCallWindow, PHONE_CALLS_PER_HOUR } from './botCalls.js';
 import { hash, NICK_ACCOUNTS, NICK_PHONE } from '../calendarReminders/service.js';
 
 export const ARCHER_CHAT = 'f4131f81-27c5-4332-902a-a0d9873dfeb9';
@@ -21,9 +21,9 @@ export function archerOwner(ctx: AppContext, user: UserRow, conversationId = ARC
 }
 export function outboundReady(ctx: AppContext, user: UserRow, calendar = false, reservedLogId='') {
   archerOwner(ctx,user);
-  const settings = ctx.db.prepare('SELECT * FROM bot_call_settings WHERE user_id=?').get(user.id) as {phone:string|null;phone_enabled:number;dnd:number;window_start:string;window_end:string;timezone:string}|undefined;
+  const settings = ctx.db.prepare('SELECT * FROM bot_call_settings WHERE user_id=?').get(user.id) as {phone:string|null;phone_enabled:number;dnd:number;dnd_until_ms:number|null;window_start:string;window_end:string;timezone:string}|undefined;
   const policy = ctx.db.prepare('SELECT enabled FROM bot_outbound_policy WHERE user_id=? AND conversation_id=?').get(user.id,ARCHER_CHAT) as {enabled:number}|undefined;
-  if (!settings || settings.phone !== NICK_PHONE || !settings.phone_enabled || settings.dnd || !policy?.enabled || !ctx.db.prepare('SELECT 1 FROM bot_call_bots WHERE user_id=? AND conversation_id=? AND enabled=1').get(user.id,ARCHER_CHAT)) throw new Error('Archer phone calling is disabled or paused.');
+  if (!settings || settings.phone !== NICK_PHONE || !settings.phone_enabled || dndActive(settings) || !policy?.enabled || !ctx.db.prepare('SELECT 1 FROM bot_call_bots WHERE user_id=? AND conversation_id=? AND enabled=1').get(user.id,ARCHER_CHAT)) throw new Error('Archer phone calling is disabled or paused.');
   if (!ctx.liveVoice || !phoneConfigured(ctx.doppler)) throw new Error('Existing phone connection unavailable.');
   if (!calendar && !inCallWindow(settings,Date.now())) throw new Error('Outside your calling hours.');
   if ((ctx.db.prepare('SELECT count(*) AS n FROM bot_phone_calls WHERE user_id=? AND started_ms>? AND id<>?').get(user.id,Date.now()-3600_000,reservedLogId) as {n:number}).n >= PHONE_CALLS_PER_HOUR) throw new Error('Hourly call limit reached.');

@@ -5,6 +5,7 @@ import type { AppContext } from '../context.js';
 import type { ConversationRow, UserRow } from '../db/db.js';
 import { canViewConversation } from '../conversations/access.js';
 import { timezone } from './routines.js';
+import { dndActive } from '../bots/botCalls.js';
 
 const time = z
   .string()
@@ -227,8 +228,9 @@ export async function tickNotifications(
       )
       .get(o.user_id, o.conversation_id) as Preference | undefined;
     const dnd = o.escalation
-      ? Boolean(
-          (ctx.db.prepare('SELECT dnd FROM bot_call_settings WHERE user_id=?').get(o.user_id) as { dnd: number } | undefined)?.dnd,
+      ? dndActive(
+          ctx.db.prepare('SELECT dnd,dnd_until_ms FROM bot_call_settings WHERE user_id=?').get(o.user_id) as
+            { dnd: number; dnd_until_ms: number | null } | undefined,
         )
       : false;
     if (

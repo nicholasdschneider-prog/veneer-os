@@ -3,7 +3,7 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { fileURLToPath } from 'node:url';
 import { migrate } from '../src/db/migrate.js';
 import { createBotService, proposalSchema } from '../src/bots/service.js';
-import { botCalls, inCallWindow, normalizePhone, startPhoneCall, tickBotCalls, PAUSE_MS, PHONE_CALLS_PER_HOUR, RETRY_MS, RING_MS } from '../src/bots/botCalls.js';
+import { botCalls, dndActive, inCallWindow, MAX_DND_MINUTES, normalizePhone, startPhoneCall, tickBotCalls, PAUSE_MS, PHONE_CALLS_PER_HOUR, RETRY_MS, RING_MS } from '../src/bots/botCalls.js';
 import { unofferedNumbers } from '../src/voice/hotlineConsent.js';
 import { releaseUnstartedPhone } from '../src/voice/phoneReservation.js';
 import { bridgeTwiml, ensureSip, phoneRoomName, sipHost, sipUriFor, twilioProvider } from '../src/voice/phone.js';
@@ -65,6 +65,29 @@ describe('bot calls',()=>{
   expect(tickBotCalls(ctx).pushes).toEqual([]);expect(calls.poll(false).ring).toBeNull();
   // Using Veneer right now makes a call welcome outside the hours.
   expect(calls.poll(true).ring).not.toBeNull();
+ });
+ it('pauses every ring and phone call for a timed do not disturb, then resumes by itself',()=>{
+  const now=Date.now();
+  expect(dndActive({dnd:0,dnd_until_ms:null},now)).toBe(false);expect(dndActive({dnd:1,dnd_until_ms:null},now)).toBe(true);
+  expect(dndActive({dnd:0,dnd_until_ms:now+1},now)).toBe(true);expect(dndActive({dnd:0,dnd_until_ms:now},now)).toBe(false);expect(dndActive(undefined,now)).toBe(false);
+  const a=raise('a','a1');enable('a');const calls=botCalls(ctx,user);
+  calls.update({phone:'(574) 555-0100',phoneEnabled:true});
+  expect(()=>calls.update({dndMinutes:MAX_DND_MINUTES+1})).toThrow();expect(()=>calls.update({dndMinutes:-1})).toThrow();
+  const s=calls.update({dndMinutes:60});
+  expect(s).toMatchObject({dnd:false,dndUntil:new Date(now+3600_000).toISOString()});
+  expect(calls.poll(true).ring).toBeNull();
+  vi.advanceTimersByTime(30*60_000);expect(tickBotCalls(ctx)).toEqual({pushes:[],phones:[]});expect(calls.poll(true).ring).toBeNull();
+  // A pause started mid-ring ends that ring as missed, never answered.
+  vi.advanceTimersByTime(30*60_000);
+  expect(calls.settings().dndUntil).toBeNull();
+  expect(calls.poll(true).ring?.decisionId).toBe(a.id);
+  calls.update({dndMinutes:120});expect(calls.poll(true).ring).toBeNull();
+  expect(db.prepare('SELECT state FROM bot_call_rings WHERE decision_id=?').get(a.id)).toEqual({state:'missed'});
+  // Resume now, and turning the switch off, both clear the timer.
+  expect(calls.update({dndMinutes:0}).dndUntil).toBeNull();
+  calls.update({dndMinutes:60});calls.update({dnd:true});expect(calls.settings().dndUntil).not.toBeNull();
+  expect(calls.update({dnd:false})).toMatchObject({dnd:false,dndUntil:null});
+  expect(service.view({user},service.read({user},a.id)).answer).toBeNull();
  });
  it('never rings during a live call and waits a pause after it',()=>{
   const a=raise('a','a1');enable('a');const calls=botCalls(ctx,user);

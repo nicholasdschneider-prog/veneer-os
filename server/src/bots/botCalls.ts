@@ -20,9 +20,19 @@ export const PRESENT_MS = 60_000;
 /** At most this many phone calls to one person in any hour, whatever the retries ask for. */
 export const PHONE_CALLS_PER_HOUR = 6;
 
+/** The longest timed pause, so "until 8 AM" always fits. */
+export const MAX_DND_MINUTES = 25 * 60;
+
+/** Do not disturb is on, or a timed pause has not run out yet. A finished timer needs no job: calls simply resume. */
+export function dndActive(s: { dnd: number | boolean | null | undefined; dnd_until_ms?: number | null } | undefined, now = Date.now()) {
+  return !!s && (!!s.dnd || (s.dnd_until_ms ?? 0) > now);
+}
+
 const time = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/);
 export const callSettingsSchema = z.object({
   dnd: z.boolean().optional(),
+  /** Pause calls for this many minutes from now; 0 or null ends the pause. */
+  dndMinutes: z.number().int().min(0).max(MAX_DND_MINUTES).nullable().optional(),
   windowStart: time.optional(),
   windowEnd: time.optional(),
   bot: z.object({ conversationId: z.string().min(1).max(100), enabled: z.boolean() }).strict().optional(),
@@ -37,7 +47,7 @@ export function normalizePhone(input: string): string | null {
   return E164.test(value) ? value : null;
 }
 
-interface SettingsRow { dnd: number; window_start: string; window_end: string; timezone: string; active_ms: number; idle_ms: number; phone: string | null; phone_enabled: number }
+interface SettingsRow { dnd: number; dnd_until_ms: number | null; window_start: string; window_end: string; timezone: string; active_ms: number; idle_ms: number; phone: string | null; phone_enabled: number }
 type Ctx = Pick<AppContext, 'db' | 'liveVoice'> & { doppler?: Pick<AppContext['doppler'], 'get'> };
 export interface PhoneCall { userId: number; logId: string; to: string; conversationId: string; decisionId: string | null }
 interface RingRow { decision_id: string; state: 'ringing' | 'missed' | 'answered' | 'stopped'; attempts: number; ring_started_ms: number; next_attempt_ms: number; pushed: number; escalated: number }
@@ -86,11 +96,11 @@ export function botCalls(ctx: Ctx, user: UserRow) {
     const busy = onCall();
     const ringing = db.prepare("SELECT * FROM bot_call_rings WHERE user_id=? AND state='ringing'").get(user.id) as RingRow | undefined;
     const escalatedWaiting = () => !!db.prepare("SELECT 1 FROM bot_call_rings WHERE user_id=? AND escalated=1 AND state<>'stopped'").get(user.id);
-    if (!ringing && (s.dnd || busy || (!bots.size && !escalatedWaiting()))) return null;
+    if (!ringing && (dndActive(s, now) || busy || (!bots.size && !escalatedWaiting()))) return null;
     const line = answerable();
     if (ringing) {
       const d = line.find(q => q.id === ringing.decision_id);
-      if (d && (bots.has(d.conversation_id) || ringing.escalated) && !s.dnd && !busy && now - ringing.ring_started_ms < RING_MS) return view(ringing, d, now);
+      if (d && (bots.has(d.conversation_id) || ringing.escalated) && !dndActive(s, now) && !busy && now - ringing.ring_started_ms < RING_MS) return view(ringing, d, now);
       miss(ringing.decision_id, now);
       return null;
     }
@@ -114,18 +124,21 @@ export function botCalls(ctx: Ctx, user: UserRow) {
       .map(b => ({ conversationId: b.conversation_id, name: b.name, enabled: enabled.has(b.conversation_id) }));
   };
   const phoneAvailable = () => !!ctx.doppler && phoneConfigured(ctx.doppler);
-  const settings = () => { const s = row(); return { dnd: !!s.dnd, windowStart: s.window_start, windowEnd: s.window_end, timezone: s.timezone, bots: bots(),
+  const settings = (now = Date.now()) => { const s = row(); return { dnd: !!s.dnd,
+    dndUntil: (s.dnd_until_ms ?? 0) > now ? new Date(s.dnd_until_ms!).toISOString() : null, windowStart: s.window_start, windowEnd: s.window_end, timezone: s.timezone, bots: bots(),
     phone: s.phone, phoneEnabled: !!s.phone_enabled && !!s.phone, phoneAvailable: phoneAvailable() }; };
   const phoneCallsLastHour = (now: number) => (db.prepare('SELECT count(*) AS n FROM bot_phone_calls WHERE user_id=? AND started_ms>?').get(user.id, now - 3600_000) as { n: number }).n;
   const logPhoneCall = (decisionId: string | null, now: number) => reservePhone(db,user.id,row().phone!,decisionId,now);
   return {
     advance,
     settings,
-    update(input: unknown) {
+    update(input: unknown, now = Date.now()) {
       const a = callSettingsSchema.parse(input);
       db.transaction(() => {
         row();
-        if (a.dnd !== undefined) db.prepare('UPDATE bot_call_settings SET dnd=? WHERE user_id=?').run(Number(a.dnd), user.id);
+        // Turning the switch off ends any timed pause too, so "off" always means calls are back.
+        if (a.dnd !== undefined) db.prepare('UPDATE bot_call_settings SET dnd=?,dnd_until_ms=CASE WHEN ? THEN dnd_until_ms ELSE NULL END WHERE user_id=?').run(Number(a.dnd), Number(a.dnd), user.id);
+        if (a.dndMinutes !== undefined) db.prepare('UPDATE bot_call_settings SET dnd_until_ms=? WHERE user_id=?').run(a.dndMinutes ? now + a.dndMinutes * 60_000 : null, user.id);
         if (a.windowStart) db.prepare('UPDATE bot_call_settings SET window_start=? WHERE user_id=?').run(a.windowStart, user.id);
         if (a.windowEnd) db.prepare('UPDATE bot_call_settings SET window_end=? WHERE user_id=?').run(a.windowEnd, user.id);
         if (a.phone !== undefined) {
@@ -144,7 +157,7 @@ export function botCalls(ctx: Ctx, user: UserRow) {
             .run(user.id, a.bot.conversationId, Number(a.bot.enabled));
         }
       })();
-      return settings();
+      return settings(now);
     },
     /** An open, visible tab checks in. `active` means real input since its last check. */
     poll(active: boolean, now = Date.now()) {
@@ -185,7 +198,7 @@ export function botCalls(ctx: Ctx, user: UserRow) {
     phoneFor(ring: Ring, now = Date.now()): PhoneCall | null {
       return db.transaction(() => {
         const s = row();
-        if (!s.phone_enabled || !s.phone || !phoneAvailable() || onCall()) return null;
+        if (dndActive(s, now) || !s.phone_enabled || !s.phone || !phoneAvailable() || onCall()) return null;
         if (now - s.active_ms <= PRESENT_MS || !inCallWindow(s, now) || phoneCallsLastHour(now) >= PHONE_CALLS_PER_HOUR) return null;
         const reserved = db.prepare("UPDATE bot_call_rings SET state='answered',next_attempt_ms=?,pushed=1,escalated=0 WHERE user_id=? AND decision_id=? AND state='ringing'").run(now + RETRY_MS, user.id, ring.decisionId);
         if (!reserved.changes) return null;

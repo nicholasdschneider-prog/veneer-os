@@ -62,10 +62,11 @@ describe('original Archer non-decision calls',()=>{
     expect(db.prepare('SELECT phase FROM phone_call_locks').get()).toEqual({phase:'ACCEPTED'});
     expect(await requestOutboundCall(ctx,user,ARCHER_CHAT,input)).toMatchObject({state:'STARTED',execute:false,replayed:false});expect(ctx.liveVoice!.start).toHaveBeenCalledTimes(1);
   });
-  it.each(['other-bot','human','different-phone','disabled','dnd','owner-revoked'] as const)('denies %s before reservation',async mode=>{
+  it.each(['other-bot','human','different-phone','disabled','dnd','dnd-timer','owner-revoked'] as const)('denies %s before reservation',async mode=>{
     if(mode==='different-phone')db.prepare('UPDATE bot_call_settings SET phone=?').run('+15550009999');
     if(mode==='disabled')db.prepare('UPDATE bot_outbound_policy SET enabled=0').run();
     if(mode==='dnd')db.prepare('UPDATE bot_call_settings SET dnd=1').run();
+    if(mode==='dnd-timer')db.prepare('UPDATE bot_call_settings SET dnd_until_ms=?').run(Date.now()+60_000);
     if(mode==='owner-revoked')db.prepare("UPDATE users SET role='member'").run();
     await expect(requestOutboundCall(ctx,user,mode==='other-bot'?'other':mode==='human'?undefined:ARCHER_CHAT,input)).rejects.toThrow();
     expect(ctx.liveVoice!.start).not.toHaveBeenCalled();expect(db.prepare('SELECT count(*) AS n FROM bot_phone_calls').get()).toEqual({n:0});
