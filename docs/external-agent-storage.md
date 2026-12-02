@@ -78,3 +78,32 @@ No Time Machine destination or off-machine replication was established during
 this migration. The audit is in the operator task's
 `backup-migration-20261027-134024` folder. Original filenames/timestamps were
 preserved, and all seven transferred archives passed SHA-256 verification.
+
+
+## December 2 reboot-unlock repair
+
+The login LaunchAgents again failed to unlock the encrypted SSD after reboot
+with macOS error -69464. Interactive unlock recovered the services without an
+application restart. The root helper source is
+`installer/veneer-volume/boot-unlock.py`; its safety tests are
+`test_boot_unlock.py` in that directory.
+
+The prepared system LaunchDaemon is `com.veneer.volume-unlock`. It runs
+`/usr/bin/python3 -I` against the root-owned helper in
+`/Library/PrivilegedHelperTools/com.veneer.volume-unlock` at boot and every
+60 seconds. Its configuration pins the volume UUID and mount point. Configuration
+and recovery key must be root-owned mode 0600 inside a mode 0700 directory.
+The passphrase travels only on diskutil stdin. The helper does not run business
+code, change encryption, create substitute data directories, or force unmounts.
+Existing user service guards remain in place and perform their original checks.
+
+Installation requires administrator authentication. The prepared installer and
+host validation record live in the December 2 incident audit. A successful
+already-mounted check alone does not prove locked-volume recovery: a later
+approved reboot or maintenance-window locked-volume test is required. Do not
+lock/unmount the live SSD to test while business services use it.
+
+Rollback removes only the system helper: boot out
+`system/com.veneer.volume-unlock`, remove its LaunchDaemon plist and root-owned
+helper directory. This does not unmount the SSD or change existing service guards.
+The private helper log is `/var/log/veneer-volume-unlock.log`.
