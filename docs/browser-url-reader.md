@@ -60,6 +60,51 @@ The result includes `ok`, `final_url`, `fetched_at`, `title`, `text`, `tables`, 
 - Top-level redirects must remain on the requested origin. For an HTTP-to-HTTPS or sign-in redirect, request the final site's URL and complete any login in Veneer Browser. Cookies and saved profile logins remain inside the browser.
 - Without `wait_for`, a nonempty rendered page qualifies, except a simple loading placeholder. For monitoring, always supply a specific readiness condition.
 
+## Structured script data (2026-12-02)
+
+Added in build #1195 for ERVP's catalog tool, so product data that only exists in page markup can be read through the signed-in browser instead of scripted HTTP requests. Opt in with `scripts`; reads without it are unchanged and return no `scripts` key.
+
+```json
+{
+  "url": "https://shop.example/product/abc",
+  "wait_for": { "selector": "h1" },
+  "scripts": {
+    "ld_json": true,
+    "inline_match": ["algoliaConfig", "initConfigurableOptions", "\"jsonConfig\"", "shippingMethodData"],
+    "attrs": ["data-product-sku"],
+    "body_class": true
+  }
+}
+```
+
+A successful read then includes:
+
+```json
+"scripts": {
+  "ld_json": [{ "text": "{\"@type\":\"Product\",...}", "truncated": false }],
+  "inline": [{ "matches": ["algoliaConfig"], "text": "window.algoliaConfig = JSON.parse('...')", "truncated": false }],
+  "attrs": { "data-product-sku": ["ABC-1", "ABC-2"] },
+  "body_class": "catalog-product-view ...",
+  "truncated": false,
+  "dropped": { "ld_json": 0, "inline": 0 }
+}
+```
+
+- `ld_json`: text of every `<script type="application/ld+json">`, in document order.
+- `inline_match`: up to 10 case-sensitive literal substrings, 8 to 100 characters each. Each inline script (no `src`, any `type`, including `text/x-magento-init`) that contains at least one of them is returned once, with every pattern it contains in `matches`.
+- `attrs`: up to 10 `data-*` attribute names. Each returns its distinct values in document order, up to 500 values of 1,000 characters each. Other attributes such as `value`, `content` or `nonce` are refused because they can hold form keys and tokens.
+- `body_class`: the `<body>` class attribute, up to 4,000 characters, or `null`.
+- Limits: 50 blocks per list, 500,000 characters per block and 1,000,000 characters across all script output (blocks, attribute values and body class, in that order). A cut block has `truncated: true` and is not valid JSON. Blocks skipped by the count or total limits are counted in `dropped`. `scripts.truncated` is true when anything was cut or dropped. The top-level `truncated` covers only `text` and `tables`.
+- This is read-only extraction from the page this read already loaded. It makes no extra navigation or requests, changes no cookies or headers, and evaluates no page JavaScript. It reads the whole document regardless of `wait_for.selector`. The data is captured once the readiness condition holds, so a script that the page injects later may be missing. Wait for visible content that appears with it. A `<script>` element cannot be a `wait_for.selector` because it is never visible.
+- Inline script text and `data-*` values are new data exposure compared with `text`. The substring filter keeps the response limited to blocks the caller named.
+
+The local script passes the field through unchanged:
+
+```sh
+node scripts/veneer-browser-fetch.mjs CHAT_ID \
+  '{"url":"https://shop.example/product/abc","wait_for":{"selector":"h1"},"scripts":{"ld_json":true,"inline_match":["algoliaConfig"],"attrs":["data-product-sku"],"body_class":true}}'
+```
+
 ## Review and verification
 
 The implementation was checked against concurrent interactive commands, expired agent-turn credentials, cross-origin redirects, blank/loading pages, lost target creation replies, output truncation, and cleanup failures. It retains the chat command queue, derives the script's acting user from the chat, checks the owner is active, and leaves the saved profile untouched. Scripts use the chat's currently selected profile, so an intentional profile change also changes future script reads.

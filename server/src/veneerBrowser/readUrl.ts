@@ -22,10 +22,30 @@ export const ReadUrlSchema = z.object({
   }).strict().optional(),
   timeout_ms: z.number().int().min(1000).max(60000).default(30000),
   max_chars: z.number().int().min(100).max(200000).default(50000),
+  // Opt-in structured data from the loaded page's own markup (2026-12-02).
+  scripts: z.object({
+    ld_json: z.boolean().optional(),
+    // Case-sensitive literal substrings; short patterns would match every script.
+    inline_match: z.array(z.string().min(8).max(100)).min(1).max(10).optional(),
+    // data-* only: value/content/nonce attributes can hold form keys and tokens.
+    attrs: z.array(z.string().regex(/^data-[a-z0-9_.:-]{1,95}$/)).min(1).max(10).optional(),
+    body_class: z.boolean().optional(),
+  }).strict().refine(value => value.ld_json || value.inline_match || value.attrs || value.body_class,
+    'Request at least one kind of script data.').optional(),
 }).strict();
 
 export type ReadUrlInput = z.input<typeof ReadUrlSchema>;
 export type ReadUrlRequest = z.output<typeof ReadUrlSchema>;
+export interface ReadUrlScriptBlock { text: string; truncated: boolean }
+export interface ReadUrlScripts {
+  ld_json: ReadUrlScriptBlock[];
+  inline: Array<ReadUrlScriptBlock & { matches: string[] }>;
+  attrs: Record<string, string[]>;
+  body_class: string | null;
+  truncated: boolean;
+  dropped: { ld_json: number; inline: number };
+}
+export const SCRIPT_LIMITS = { block: 500000, total: 1000000, blocks: 50, values: 500, value: 1000, bodyClass: 4000 } as const;
 export interface ReadUrlResult {
   ok: boolean;
   final_url: string | null;
@@ -34,6 +54,7 @@ export interface ReadUrlResult {
   text: string;
   tables: string[][][];
   truncated: boolean;
+  scripts?: ReadUrlScripts;
   error?: { code: string; message: string };
 }
 
@@ -80,11 +101,56 @@ const READ_DOCUMENT = `function(options) {
   }
   const trimmed = fullText.trim();
   const loading = /^(loading[. …]*|please wait[. …]*)$/i.test(trimmed);
+  const ready = document.readyState !== 'loading' && !!trimmed && !loading
+    && (!wanted || fullText.includes(wanted)) && rows >= (options.wait_for?.min_rows || 0);
+  // Read-only markup extraction, whole document, only once the page is ready.
+  let scripts;
+  const want = options.scripts;
+  if (ready && want) {
+    const limits = options.limits;
+    let total = limits.total;
+    scripts = { ld_json: [], inline: [], attrs: {}, body_class: null, truncated: false, dropped: { ld_json: 0, inline: 0 } };
+    const take = (text, list, key, extra) => {
+      if (list.length >= limits.blocks || total <= 0) { scripts.dropped[key]++; scripts.truncated = true; return; }
+      const kept = text.slice(0, Math.min(limits.block, total));
+      total -= kept.length;
+      const cut = kept.length < text.length;
+      if (cut) scripts.truncated = true;
+      list.push({ ...extra, text: kept, truncated: cut });
+    };
+    const all = [...document.querySelectorAll('script')];
+    if (want.ld_json) for (const el of all) {
+      if ((el.getAttribute('type') || '').trim().toLowerCase() !== 'application/ld+json') continue;
+      take((el.textContent || '').trim(), scripts.ld_json, 'ld_json', {});
+    }
+    if (want.inline_match) for (const el of all) {
+      if (el.hasAttribute('src')) continue;
+      const text = el.textContent || '';
+      const matches = want.inline_match.filter(pattern => text.includes(pattern));
+      if (matches.length) take(text, scripts.inline, 'inline', { matches });
+    }
+    for (const name of want.attrs || []) {
+      const values = [];
+      for (const el of document.querySelectorAll('[' + CSS.escape(name) + ']')) {
+        const value = el.getAttribute(name) || '';
+        if (values.includes(value.slice(0, limits.value))) continue;
+        if (values.length >= limits.values || total <= 0) { scripts.truncated = true; break; }
+        const kept = value.slice(0, Math.min(limits.value, total));
+        if (kept.length < value.length) scripts.truncated = true;
+        total -= kept.length;
+        values.push(kept);
+      }
+      scripts.attrs[name] = values;
+    }
+    if (want.body_class && document.body) {
+      const value = document.body.getAttribute('class') || '';
+      scripts.body_class = value.slice(0, Math.max(0, Math.min(limits.bodyClass, total)));
+      if (scripts.body_class.length < value.length) scripts.truncated = true;
+    }
+  }
   return { url: location.href, title: document.title.slice(0, 1000),
     text: fullText.slice(0, options.max_chars), tables,
-    truncated: truncated || fullText.length > options.max_chars,
-    ready: document.readyState !== 'loading' && !!trimmed && !loading
-      && (!wanted || fullText.includes(wanted)) && rows >= (options.wait_for?.min_rows || 0) };
+    truncated: truncated || fullText.length > options.max_chars, ready, scripts };
 }`;
 
 class ReadFailure extends Error {
@@ -113,7 +179,7 @@ export async function readBrowserUrl(
     } finally { if (timer) clearTimeout(timer); }
   };
   try {
-    cdp = await connect(connection.cdpUrl, { caFile: connection.caFile, timeoutMs: remaining(), maxPayloadBytes: 4 * 1024 * 1024 });
+    cdp = await connect(connection.cdpUrl, { caFile: connection.caFile, timeoutMs: remaining(), maxPayloadBytes: (request.scripts ? 16 : 4) * 1024 * 1024 });
     const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<any> => timed(cdp!.send(method, params, sessionId));
     // Keep the creation reply even if our deadline passes, so cleanup knows the
     // exact target to close. CDP's own command timeout still bounds this step.
@@ -152,7 +218,7 @@ export async function readBrowserUrl(
         const world = await send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'veneer-url-reader' }, sessionId);
         const evaluated = await send('Runtime.callFunctionOn', {
           functionDeclaration: READ_DOCUMENT, executionContextId: world.executionContextId,
-          arguments: [{ value: request }], returnByValue: true,
+          arguments: [{ value: { ...request, limits: SCRIPT_LIMITS } }], returnByValue: true,
         }, sessionId);
         const value = evaluated.result?.value;
         if (value?.invalidSelector) throw new ReadFailure('invalid_selector', 'The readiness selector is not valid CSS.');
@@ -161,7 +227,8 @@ export async function readBrowserUrl(
             throw new ReadFailure('redirect_blocked', 'The page left the requested origin.');
           }
           last = { ok: true, final_url: value.url, fetched_at: new Date().toISOString(),
-            title: value.title, text: value.text, tables: value.tables, truncated: value.truncated };
+            title: value.title, text: value.text, tables: value.tables, truncated: value.truncated,
+            ...(request.scripts && value.scripts ? { scripts: value.scripts } : {}) };
           if (value.ready && !navigationBlocked) return last;
         }
       } catch (error) {
