@@ -32,6 +32,8 @@ export const ReadUrlSchema = z.object({
     body_class: z.boolean().optional(),
   }).strict().refine(value => value.ld_json || value.inline_match || value.attrs || value.body_class,
     'Request at least one kind of script data.').optional(),
+  // Opt-in text of named elements, including collapsed or hidden ones (2026-12-03).
+  text_selectors: z.array(z.string().trim().min(1).max(500)).min(1).max(10).optional(),
 }).strict();
 
 export type ReadUrlInput = z.input<typeof ReadUrlSchema>;
@@ -46,6 +48,8 @@ export interface ReadUrlScripts {
   dropped: { ld_json: number; inline: number };
 }
 export const SCRIPT_LIMITS = { block: 500000, total: 1000000, blocks: 50, values: 500, value: 1000, bodyClass: 4000 } as const;
+export interface ReadUrlSelectedText { selector: string; matches: number; text: string; truncated: boolean }
+export const SELECTED_TEXT_LIMITS = { elements: 50, selector: 100000, total: 200000 } as const;
 export interface ReadUrlResult {
   ok: boolean;
   final_url: string | null;
@@ -55,6 +59,7 @@ export interface ReadUrlResult {
   tables: string[][][];
   truncated: boolean;
   scripts?: ReadUrlScripts;
+  selected_text?: ReadUrlSelectedText[];
   error?: { code: string; message: string };
 }
 
@@ -148,9 +153,49 @@ const READ_DOCUMENT = `function(options) {
       if (scripts.body_class.length < value.length) scripts.truncated = true;
     }
   }
+  // textContent of named elements even when hidden or collapsed; never script,
+  // style or template text and never form field values.
+  let selectedText;
+  const probe = document.createDocumentFragment();
+  for (const selector of options.text_selectors || []) {
+    try { probe.querySelector(selector); } catch { return { invalidTextSelector: true }; }
+  }
+  if (ready && options.text_selectors) {
+    const caps = options.textLimits;
+    let total = caps.total;
+    const BLOCK = /^(ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|BR|CAPTION|DD|DETAILS|DIALOG|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H[1-6]|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|SUMMARY|TABLE|TBODY|TD|TFOOT|TH|THEAD|TR|UL)$/;
+    const SKIP = /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TEXTAREA|SELECT|OPTION|IFRAME|OBJECT|SVG)$/;
+    selectedText = options.text_selectors.map((selector, index) => {
+      // Outermost matches only, so nested matches are not repeated.
+      const roots = [...document.querySelectorAll(selector)].filter(el => !el.parentElement || !el.parentElement.closest(selector));
+      const limit = Math.max(0, Math.min(caps.selector, total));
+      let size = 0, cut = roots.length > caps.elements;
+      const blocks = [];
+      for (const el of roots.slice(0, caps.elements)) {
+        if (size > limit) { cut = true; break; }
+        const parts = [];
+        const walk = node => {
+          if (size > limit) return;
+          // Source newlines inside text are spacing, not block boundaries.
+          if (node.nodeType === 3) { const piece = node.data.replace(/\\s+/g, ' ').slice(0, limit - size + 1); parts.push(piece); size += piece.length; return; }
+          if (node.nodeType !== 1 || SKIP.test(node.nodeName.toUpperCase())) return;
+          const block = BLOCK.test(node.nodeName.toUpperCase());
+          if (block) parts.push('\\n');
+          for (const child of node.childNodes) walk(child);
+          if (block) parts.push('\\n');
+        };
+        walk(el);
+        blocks.push(parts.join('').split('\\n').map(line => line.replace(/\\s+/g, ' ').trim()).filter(Boolean).join('\\n'));
+      }
+      let text = blocks.filter(Boolean).join('\\n\\n');
+      if (size > limit || text.length > limit) { text = text.slice(0, limit); cut = true; }
+      total -= text.length;
+      return { selector, matches: roots.length, text, truncated: cut };
+    });
+  }
   return { url: location.href, title: document.title.slice(0, 1000),
     text: fullText.slice(0, options.max_chars), tables,
-    truncated: truncated || fullText.length > options.max_chars, ready, scripts };
+    truncated: truncated || fullText.length > options.max_chars, ready, scripts, selectedText };
 }`;
 
 class ReadFailure extends Error {
@@ -179,7 +224,7 @@ export async function readBrowserUrl(
     } finally { if (timer) clearTimeout(timer); }
   };
   try {
-    cdp = await connect(connection.cdpUrl, { caFile: connection.caFile, timeoutMs: remaining(), maxPayloadBytes: (request.scripts ? 16 : 4) * 1024 * 1024 });
+    cdp = await connect(connection.cdpUrl, { caFile: connection.caFile, timeoutMs: remaining(), maxPayloadBytes: (request.scripts ? 16 : request.text_selectors ? 8 : 4) * 1024 * 1024 });
     const send = (method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<any> => timed(cdp!.send(method, params, sessionId));
     // Keep the creation reply even if our deadline passes, so cleanup knows the
     // exact target to close. CDP's own command timeout still bounds this step.
@@ -218,17 +263,19 @@ export async function readBrowserUrl(
         const world = await send('Page.createIsolatedWorld', { frameId: tree.frameTree.frame.id, worldName: 'veneer-url-reader' }, sessionId);
         const evaluated = await send('Runtime.callFunctionOn', {
           functionDeclaration: READ_DOCUMENT, executionContextId: world.executionContextId,
-          arguments: [{ value: { ...request, limits: SCRIPT_LIMITS } }], returnByValue: true,
+          arguments: [{ value: { ...request, limits: SCRIPT_LIMITS, textLimits: SELECTED_TEXT_LIMITS } }], returnByValue: true,
         }, sessionId);
         const value = evaluated.result?.value;
         if (value?.invalidSelector) throw new ReadFailure('invalid_selector', 'The readiness selector is not valid CSS.');
+        if (value?.invalidTextSelector) throw new ReadFailure('invalid_selector', 'A text_selectors entry is not valid CSS.');
         if (value?.url && value.url !== blankUrl && value.url !== 'about:blank') {
           if (!readableUrl(value.url) || new URL(value.url).origin !== origin) {
             throw new ReadFailure('redirect_blocked', 'The page left the requested origin.');
           }
           last = { ok: true, final_url: value.url, fetched_at: new Date().toISOString(),
             title: value.title, text: value.text, tables: value.tables, truncated: value.truncated,
-            ...(request.scripts && value.scripts ? { scripts: value.scripts } : {}) };
+            ...(request.scripts && value.scripts ? { scripts: value.scripts } : {}),
+            ...(request.text_selectors && value.selectedText ? { selected_text: value.selectedText } : {}) };
           if (value.ready && !navigationBlocked) return last;
         }
       } catch (error) {

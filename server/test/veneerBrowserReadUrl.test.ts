@@ -33,6 +33,17 @@ describe('URL reader request boundary', () => {
     expect(ok({ ld_json: false })).toBe(false);
     expect(ReadUrlSchema.parse({ url: 'https://example.com' })).not.toHaveProperty('scripts');
   });
+
+  it('accepts bounded opt-in text selectors and leaves default requests without them', () => {
+    const ok = (text_selectors: unknown) => ReadUrlSchema.safeParse({ url: 'https://example.com', text_selectors }).success;
+    expect(ok(['[x-data="productSpecifications"]', '#specs'])).toBe(true);
+    expect(ok([])).toBe(false);
+    expect(ok([' '])).toBe(false);
+    expect(ok(['x'.repeat(501)])).toBe(false);
+    expect(ok(Array.from({ length: 11 }, (_, n) => `#s${n}`))).toBe(false);
+    expect(ok('#specs')).toBe(false);
+    expect(ReadUrlSchema.parse({ url: 'https://example.com' })).not.toHaveProperty('text_selectors');
+  });
 });
 
 // Opt-in real Chrome fixture. It never uses a personal Chrome profile or network
@@ -67,6 +78,26 @@ describe.skipIf(!process.env.VENEER_BROWSER_TEST_CHROME)('rendered URL reader in
       }
       if (req.url === '/many') {
         res.end(`<body data-x="1">Many${[1, 2, 3, 4].map(n => `<script>var block${n} = "marker-text ${'z'.repeat(400000)}";</script>`).join('')}</body>`);
+        return;
+      }
+      if (req.url === '/specs') {
+        res.end(`<title>Specs</title><body><h1>Slide-out kit</h1>
+          <div x-data="productSpecifications" class="hidden-desktop" style="display:none">
+            <h3>Specifications</h3>
+            <dl><dt>Shipping Dimensions</dt>   <dd>24 x 12 x 6,   18 lbs</dd>
+            <dt>UPC</dt><dd>&nbsp;012345678905 </dd></dl>
+            <table><tr><th>Color</th><td>Black</td></tr></table>
+            <script>var hiddenScript = "never-returned";</script><style>.x{color:red}</style>
+            <input type="hidden" name="form_key" value="secret-form-key"><textarea>typed-secret</textarea>
+          </div>
+          <div class="pretty"><dd>
+              10 x 4,
+              2 lbs
+            </dd><span>UPC</span>
+            <span>0123</span></div>
+          <details><summary>More</summary><div class="spec-row">Weight <b>18</b> lbs</div></details>
+          <div class="spec-row" hidden>Second <span class="spec-row">nested</span></div>
+          <div id="big" style="display:none">${'w '.repeat(150000)}</div></body>`);
         return;
       }
       if (req.url === '/same-redirect') { res.end('<script>location.replace("/ready")</script>'); return; }
@@ -145,6 +176,30 @@ describe.skipIf(!process.env.VENEER_BROWSER_TEST_CHROME)('rendered URL reader in
     expect(scripts.truncated).toBe(true);
     expect(JSON.stringify(scripts)).not.toContain('secret-form-key');
     expect(JSON.stringify(scripts)).not.toContain('secret-script');
+  }, 10000);
+
+  it('returns hidden and collapsed text for opt-in selectors with caps', async () => {
+    const plain = await read('/specs', { wait_for: { text: 'Slide-out' } });
+    expect(plain.ok).toBe(true);
+    expect(plain).not.toHaveProperty('selected_text');
+    expect(plain.text).not.toContain('Shipping Dimensions');
+    const result = await read('/specs', { wait_for: { text: 'Slide-out' },
+      text_selectors: ['[x-data="productSpecifications"]', '.spec-row', '#missing', '#big', '#big'] });
+    expect(result.ok).toBe(true);
+    const [specs, rows, missing, big, rest] = result.selected_text!;
+    expect(specs).toEqual({ selector: '[x-data="productSpecifications"]', matches: 1, truncated: false,
+      text: 'Specifications\nShipping Dimensions\n24 x 12 x 6, 18 lbs\nUPC\n012345678905\nColor\nBlack' });
+    expect(rows).toEqual({ selector: '.spec-row', matches: 2, truncated: false, text: 'Weight 18 lbs\n\nSecond nested' });
+    const pretty = await read('/specs', { wait_for: { text: 'Slide-out' }, text_selectors: ['.pretty'] });
+    expect(pretty.selected_text).toEqual([{ selector: '.pretty', matches: 1, truncated: false, text: '10 x 4, 2 lbs\nUPC 0123' }]);
+        expect(missing).toEqual({ selector: '#missing', matches: 0, text: '', truncated: false });
+    expect(big).toMatchObject({ matches: 1, truncated: true });
+    expect(big!.text).toHaveLength(100000);
+    expect(rest).toMatchObject({ matches: 1, truncated: true });
+    expect(rest!.text.length).toBe(200000 - specs!.text.length - rows!.text.length - big!.text.length);
+    const json = JSON.stringify(result.selected_text);
+    for (const hidden of ['never-returned', 'color:red', 'secret-form-key', 'typed-secret']) expect(json).not.toContain(hidden);
+    expect((await read('/specs', { wait_for: { text: 'Slide-out' }, text_selectors: ['['] })).error?.code).toBe('invalid_selector');
   }, 10000);
 
   it('charges every block and attribute against the total script budget', async () => {
