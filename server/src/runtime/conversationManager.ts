@@ -682,17 +682,40 @@ export function reconcileQuestionEvents(
   }
   flushSpan(currentSpan);
 
-  // Rows we could not tie to any turn keep the old best effort: after the last
-  // event carrying their turn id, else at the end of the transcript.
-  for (const row of questions) {
+  // Rows we could not tie to any turn: after the last event carrying their turn
+  // id, else by time among the visible events. Only a tail of a long provider
+  // session is read, so a resolved card older than everything shown belongs to
+  // history that is not on screen; dumping it at the bottom buried the chat
+  // under dozens of old Doppler cards. A pending card still needs an answer and
+  // stays at the end.
+  let earliestVisibleMs = Number.POSITIVE_INFINITY;
+  for (const event of out) {
+    const at = parseQuestionTime((event as { at?: string }).at);
+    if (Number.isFinite(at) && at < earliestVisibleMs) earliestVisibleMs = at;
+  }
+  for (const row of [...questions].sort(byCreatedAt)) {
     if (placed.has(row.request_id)) continue;
-    const insertAt = out.findLastIndex(
+    placed.add(row.request_id);
+    const rowEvents = durableQuestionEvents(row);
+    const turnIndex = out.findLastIndex(
       (event) => String((event as { turnId?: unknown }).turnId ?? '') === row.turn_id,
     );
-    const rowEvents = durableQuestionEvents(row);
-    if (insertAt < 0) out.push(...rowEvents);
-    else out.splice(insertAt + 1, 0, ...rowEvents);
-    placed.add(row.request_id);
+    if (turnIndex >= 0) {
+      out.splice(turnIndex + 1, 0, ...rowEvents);
+      continue;
+    }
+    const createdMs = parseQuestionTime(row.created_at);
+    if (row.status === 'pending' || !Number.isFinite(createdMs) || !Number.isFinite(earliestVisibleMs)) {
+      out.push(...rowEvents);
+      continue;
+    }
+    if (createdMs + QUESTION_TIME_SLACK_MS < earliestVisibleMs) continue;
+    const later = out.findIndex((event) => {
+      const at = parseQuestionTime((event as { at?: string }).at);
+      return Number.isFinite(at) && at > createdMs + QUESTION_TIME_SLACK_MS;
+    });
+    if (later < 0) out.push(...rowEvents);
+    else out.splice(later, 0, ...rowEvents);
   }
 
   return out;

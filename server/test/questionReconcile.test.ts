@@ -211,6 +211,43 @@ describe('reconcileQuestionEvents', () => {
     expect(types(out)).toEqual(['text_final', 'question_asked', 'question_answered']);
   });
 
+  it('drops resolved cards older than the visible tail instead of piling them at the bottom', () => {
+    // A long Claude session is read as a tail: no turn_started, only recent rows.
+    const events = [
+      final('t0', 'recent work', '2026-12-04T13:38:35.000Z'),
+      final('t0', 'latest reply', '2026-12-04T13:43:00.000Z'),
+    ];
+    const old = [
+      row({ request_id: 'old-1', created_at: '2026-11-17 21:15:50' }),
+      row({ request_id: 'old-2', created_at: '2026-11-17 21:30:50', status: 'expired', answers_json: '{}' }),
+    ];
+
+    const out = reconcileQuestionEvents(events, old);
+
+    expect(types(out)).toEqual(['text_final', 'text_final']);
+  });
+
+  it('places an unmatched card by time among visible events', () => {
+    const events = [
+      final('t0', 'before', '2026-12-04T13:38:35.000Z'),
+      final('t0', 'after', '2026-12-04T13:43:00.000Z'),
+    ];
+
+    const out = reconcileQuestionEvents(events, [row({ created_at: '2026-12-04 13:40:00' })]);
+
+    expect(types(out)).toEqual(['text_final', 'question_asked', 'question_answered', 'text_final']);
+  });
+
+  it('keeps an old pending card at the end so it can still be answered', () => {
+    const events = [final('t0', 'latest reply', '2026-12-04T13:43:00.000Z')];
+
+    const out = reconcileQuestionEvents(events, [
+      row({ created_at: '2026-11-17 21:15:50', status: 'pending', answers_json: '{}' }),
+    ]);
+
+    expect(types(out)).toEqual(['text_final', 'question_asked']);
+  });
+
   it('returns the events untouched when there are no rows', () => {
     const events = [started('t0', 'hi', '2026-09-12T04:30:00.000Z')];
     expect(reconcileQuestionEvents(events, [])).toBe(events);
