@@ -1,6 +1,8 @@
 import type Database from 'better-sqlite3';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Shopify numeric order ids are valid card roots but not canonical ids; map them by order number.
+const NUMERIC_ID=/^\d{1,30}$/;
 
 /** Current original task-owner questions, never a keyword consent/authority parser.
  * Unparseable scope stops dispatch. Reviewed source identity mapping is not eligibility.
@@ -30,11 +32,12 @@ export function purchaseDecisionHolds(db: Database.Database, taskId: string) {
     const roots=p?.as_of?.orders;
     if(!Array.isArray(roots) || !roots.length || roots.length>100) {unresolved.push(q.id);continue;}
     const valid=roots.every((root:any)=>typeof root?.order_number==='string' && /^\d{1,30}$/.test(root.order_number)
-      && (root.order_id===undefined || root.order_id===null || (typeof root.order_id==='string' && UUID.test(root.order_id))));
+      && (root.order_id===undefined || root.order_id===null || (typeof root.order_id==='string' && (UUID.test(root.order_id) || NUMERIC_ID.test(root.order_id)))));
     if(!valid) {unresolved.push(q.id);continue;}
     for(const root of roots) {
-      const mapping=!root.order_id && ready && source ? db.prepare('SELECT order_id FROM purchase_order_scopes WHERE source_id=? AND order_number=?').get(source.source_id,root.order_number) as {order_id:string}|undefined : undefined;
-      held.push({decision_id:q.id,version:q.version,order_number:root.order_number,order_id:root.order_id ?? mapping?.order_id ?? null});
+      const orderId:string|null=typeof root.order_id==='string' && UUID.test(root.order_id) ? root.order_id : null;
+      const mapping=!orderId && ready && source ? db.prepare('SELECT order_id FROM purchase_order_scopes WHERE source_id=? AND order_number=?').get(source.source_id,root.order_number) as {order_id:string}|undefined : undefined;
+      held.push({decision_id:q.id,version:q.version,order_number:root.order_number,order_id:orderId ?? mapping?.order_id ?? null});
     }
   }
   return {held_orders:held,unresolved_scope_decisions:[...new Set(unresolved)],dispatch_blocked:unresolved.length>0};

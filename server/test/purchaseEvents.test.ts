@@ -249,6 +249,22 @@ it('uses the exact original source custodian rather than other bots sharing the 
  expect(readPurchaseEvent(db,source,held.id).decision_holds.dispatch_blocked).toBe(true);
 });
 
+it('does not append decision exclusions to a scheduled task without a purchase binding',()=>{
+ heldQuestion();const plain=crypto.randomUUID();
+ db.prepare(`INSERT INTO scheduled_tasks(id,user_id,assistant_id,project_id,name,prompt,schedule_json,timezone,provider,model,enabled,next_run_at) VALUES(?,1,1,?,'Lean sweep','Synthetic sweep','{"type":"daily","time":"09:00"}','UTC','claude','fixture',1,NULL)`).run(plain,project);
+ const conversation=(db.prepare('SELECT conversation_id FROM bot_decisions').get() as {conversation_id:string}).conversation_id;
+ db.prepare(`INSERT INTO bot_decisions(id,conversation_id,source_key,proposal_key,proposal_json,assignee_id) VALUES(?,?,'fixture','other',?,1)`).run(crypto.randomUUID(),conversation,JSON.stringify({question:'Unrelated CS card'}));
+ expect(scheduler.runNow(plain).ok).toBe(true);expect(posts).toHaveLength(1);
+ expect(posts[0]!.text).not.toContain('Unresolved native decision exclusions');expect(posts[0]!.text).not.toContain('100122466');expect(posts[0]!.text).not.toContain('stops dispatch');
+});
+it('accepts a numeric Shopify order_id as a non-canonical root mapped by order number',()=>{
+ const {decision,orderId}=heldQuestion();
+ db.prepare("UPDATE bot_decisions SET proposal_json=? WHERE id=?").run(JSON.stringify({as_of:{orders:[{order_number:'100122466',order_id:'6012345678901'}]}}),decision);
+ const p=event();acceptPurchaseEvent(db,source,p);scheduler.tick();expect(posts).toHaveLength(1);
+ expect(readPurchaseEvent(db,source,p.id).decision_holds).toMatchObject({dispatch_blocked:false,unresolved_scope_decisions:[],held_orders:[{decision_id:decision,order_number:'100122466',order_id:orderId}]});
+ expect(posts[0]!.text).toContain('Unresolved native decision exclusions');
+});
+
 import { botFeatureCatalog, botFeatureInstructions } from '../src/featureGuide/catalog.js';
 import { coreVeneerRules } from '../src/instructions/context.js';
 it('publishes the retired interrupted-purchase recovery without an injected prompt',()=>{
