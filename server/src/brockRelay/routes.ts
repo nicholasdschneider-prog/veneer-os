@@ -13,6 +13,7 @@ import { jamesAuth } from '../jamesLink/routes.js';
 import { idempotency } from '../jamesLink/idempotency.js';
 import { buildCard, ownerId, verifyFileToken, BROCK_KEYS, type BrockRelay, type FileClaims } from './relay.js';
 import { redactDopplerError, setDopplerSecret } from '../secrets/doppler.js';
+import type { RelayHealth } from './health.js';
 
 /** Writes one secret to the connected Doppler config (main/prd) and refreshes the in-memory snapshot. */
 export type DopplerWriter = (pairs: { name: string; value: string }[]) => Promise<void>;
@@ -48,7 +49,7 @@ const TEST_PDF = Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endo
  * James router. File links are public and authenticated only by their signed,
  * expiring token; everything else needs the James bearer key.
  */
-export function createBrockRouter(ctx: AppContext, relay: BrockRelay, getSecret: (name: string) => string | null, mirror: AttachmentMirror, writeDoppler: DopplerWriter = contextDopplerWriter(ctx)) {
+export function createBrockRouter(ctx: AppContext, relay: BrockRelay, getSecret: (name: string) => string | null, mirror: AttachmentMirror, writeDoppler: DopplerWriter = contextDopplerWriter(ctx), health?: RelayHealth) {
   const db = ctx.db;
   const router = express.Router();
   const bots = createBotService(db);
@@ -142,6 +143,18 @@ export function createBrockRouter(ctx: AppContext, relay: BrockRelay, getSecret:
     }
     console.warn(`[brock-relay] webhook config updated (secret length ${secret.length})`);
     res.json({ ok: true, url, secret_length: secret.length, secret_sha256_prefix: crypto.createHash('sha256').update(secret).digest('hex').slice(0, 12) });
+  });
+
+  /** Sends the real delivery alert, marked TEST, through the James push. Touches no outbox row or outage state. */
+  router.post('/health/test-alert', async (req, res) => {
+    if (!req.get('idempotency-key')?.trim()) { res.status(400).json({ ok: false, error: 'idempotency_key_required' }); return; }
+    if (!health) { res.status(503).json({ ok: false, error: 'health_unavailable' }); return; }
+    try {
+      const r = await health.testAlert();
+      res.json({ ok: r.ok, push_id: r.push_id, push_status: r.status, push_error: r.last_error, text: r.text, data: r.data });
+    } catch (err) {
+      res.status(503).json({ ok: false, error: 'james_link_unavailable', detail: (err as Error).message.slice(0, 200) });
+    }
   });
 
   router.use((req: Request, res: Response, next: NextFunction) => {

@@ -508,6 +508,41 @@ export class JamesLink {
     return result.ok ? { ...result, replay: false } : result;
   }
 
+  /**
+   * A Veneer-originated health notice (the Brock relay delivery alert) into a
+   * thread James owns. It needs no human authority turn: the alert rule itself
+   * was approved by Nick and James owns relay health. It is stamped into the
+   * thread's ledger as Veneer's latest message, so the thread waits on James,
+   * and delivered like notify (webhook now; digest email if it fails).
+   * `data` is structured detail James's side can read without parsing text.
+   */
+  async systemNotice(input: { conversationId: string; text: string; kind: string; data?: Record<string, unknown> }): Promise<{ ok: boolean; push_id: number | null; status: string; last_error: string | null }> {
+    const { conversationId } = input;
+    const text = input.text.trim();
+    const now = iso(this.deps.now());
+    const followedBefore = getThread(this.db, conversationId)?.followed ?? 0;
+    const stamped = stampMessage(this.db, {
+      conversationId, direction: 'from_veneer', author: 'veneer', via: 'notify_james', sourceRef: `system:${input.kind}:${now}`, text,
+    }, this.deps.now());
+    if (!stamped) return { ok: false, push_id: null, status: 'thread_not_found', last_error: null };
+    this.db.prepare('UPDATE james_threads SET followed = ? WHERE conversation_id = ?').run(followedBefore, conversationId);
+    const event = { reason: 'notify' as const, turn: stamped.turn, created_at: now,
+      detail_json: JSON.stringify({ author: 'veneer', excerpt: excerpt(text), text, system: input.kind, ...(input.data ? { data: input.data } : {}) }) };
+    const payload = this.threadPayload(conversationId, [event])!;
+    const pushId = Number(this.db.prepare(
+      "INSERT INTO james_pushes (conversation_id, kind, payload_json, status, created_at) VALUES (?, 'thread', '{}', 'sending', ?)",
+    ).run(conversationId, now).lastInsertRowid);
+    payload.push_id = pushId;
+    this.db.transaction(() => {
+      this.db.prepare('UPDATE james_pushes SET payload_json = ? WHERE id = ?').run(JSON.stringify(payload), pushId);
+      this.db.prepare('INSERT INTO james_push_events (conversation_id, reason, turn, detail_json, push_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(conversationId, 'notify', stamped.turn, event.detail_json, pushId, now);
+    })();
+    await this.deliver(pushId, payload, {});
+    const push = this.db.prepare('SELECT status, last_error FROM james_pushes WHERE id = ?').get(pushId) as { status: string; last_error: string | null };
+    return { ok: true, push_id: pushId, status: push.status, last_error: push.last_error };
+  }
+
   // ── Delivery ──────────────────────────────────────────────────────────────
   flush(options: { force?: boolean; simulateWebhookFailure?: boolean } = {}): Promise<void> {
     const run = async () => {

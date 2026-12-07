@@ -91,3 +91,33 @@ Every endpoint except the file links needs `Authorization: Bearer <VENEER_JAMES_
 - `POST /test-card {with_attachments?}`: raises a dummy card (with a PNG and a PDF) in the test chat.
   It involves no customer, ticket or order.
 - `GET /files/{token}`: a public signed file link.
+
+## Health alerts to James
+
+James owns the relay's health (Nick, 2026-12-07). Code: `server/src/brockRelay/health.ts`. It runs on the
+same 5 s tick in the web service.
+
+Alerts are pushed through the James link (`JamesLink.systemNotice`) as a Veneer message in the relay thread
+`8dea5b0f-91a4-4e6e-badf-631f8a06ec23`, which then waits on James. Override the thread with the Doppler key
+`BROCK_RELAY_ALERT_THREAD_ID`. If the webhook fails, the push falls back to the daily digest email like any
+other James push.
+
+The push's `events[0].data` carries structured fields: `event_id`, `card_id`, `event_type`, `card_version`,
+`attempts`, `last_error`, `queued_behind` and `first_queued_at`.
+
+When it alerts:
+- **Delivery failing:** an event is still undelivered after its 4th attempt, which is the retry 10 minutes
+  after the third (about 12.5 minutes of failure in total).
+- **Event dropped:** for example, after 3 attempts on a 4xx.
+- **Once per outage:** the outage is stored in `james_link_state` (`brock_relay_outage`), so retries and
+  restarts never repeat the alert.
+- **Recovery:** one follow-up push when a delivery succeeds after the outage began and nothing is still
+  failing.
+
+Daily check (once a day, from 9 AM ET):
+- It pushes when any event has been undelivered for over 30 minutes, or when `BROCK_RELAY_MODE` is not
+  `live`.
+- It sends nothing when the relay is healthy.
+
+`POST /api/james/brock/health/test-alert` sends the real alert text, marked TEST ONLY, through the same push.
+It needs the James key and an `Idempotency-Key`, and it touches no queued event or outage state.

@@ -13,6 +13,7 @@ import { createBotService, proposalSchema, type Actor } from '../src/bots/servic
 import { retainEvidenceBytes } from '../src/bots/decisionEvidence.js';
 import { createBrockRelay, signBody, signFileToken, verifyFileToken } from '../src/brockRelay/relay.js';
 import { createBrockRouter } from '../src/brockRelay/routes.js';
+import { createRelayHealth } from '../src/brockRelay/health.js';
 import type { AppContext } from '../src/context.js';
 import type { UserRow } from '../src/db/db.js';
 
@@ -44,7 +45,7 @@ describe('Brock relay', () => {
     dir = mkdtempSync(join(tmpdir(), 'brock-relay-'));
     ctx = { db, config: { dataDir: dir, appPublicOrigin: 'https://example.test' }, manager: { listSessionFiles: vi.fn(async () => []), statusOf: async () => 'idle' } } as unknown as AppContext;
     secrets = { BROCK_RELAY_MODE: 'live', BROCK_RELAY_WEBHOOK_URL: 'https://brock.example.test/hook', BROCK_RELAY_WEBHOOK_SECRET: SECRET, BROCK_RELAY_TEST_CHAT_ID: 'test', VENEER_JAMES_API_KEY: JAMES_KEY };
-    sent = []; now = Date.parse('2026-11-25T15:00:00Z');
+    sent = []; now = Date.now();
     respond = () => new Response('ok', { status: 200 });
     const fakeFetch = (async (_url: URL, init: RequestInit) => { sent.push({ headers: init.headers as Record<string, string>, body: String(init.body) }); return respond(); }) as unknown as typeof fetch;
     relay = createBrockRelay({ db, getSecret: (n) => secrets[n] ?? null, publicBase: 'https://example.test', fetch: fakeFetch, now: () => now, log: () => {} });
@@ -279,5 +280,106 @@ describe('Brock relay', () => {
     expect(failedText).not.toContain(newSecret);
     for (const call of warn.mock.calls) expect(call.join(' ')).not.toContain(newSecret);
     warn.mockRestore();
+  });
+
+  describe('health alerts', () => {
+    let pushes: { conversationId: string; text: string; kind: string; data?: Record<string, unknown> }[];
+    let linkDown: boolean;
+    const makeHealth = () => createRelayHealth({ db, getSecret: (n) => secrets[n] ?? null, now: () => now, log: () => {},
+      notify: async (input) => { if (linkDown) throw new Error('James link is not running'); pushes.push(input); return { ok: true, push_id: pushes.length, status: 'delivered', last_error: null }; } });
+    beforeEach(() => { pushes = []; linkDown = false; });
+    const pass = async (h: ReturnType<typeof makeHealth>, advanceMs: number) => { now += advanceMs; await relay.tick(); await h.check(); };
+
+    it('alerts once when the 10-minute retry fails, never on every retry or after a restart, then reports recovery', async () => {
+      respond = () => new Response('down', { status: 503 });
+      const h = makeHealth();
+      const d = raise(); raise();
+      await pass(h, 0);                 // attempt 1
+      await pass(h, 31_000);            // attempt 2
+      await pass(h, 121_000);           // attempt 3
+      expect(pushes).toHaveLength(0);
+      await pass(h, 601_000);           // attempt 4: the 10-minute retry
+      expect(pushes).toHaveLength(1);
+      expect(pushes[0]).toMatchObject({ conversationId: '8dea5b0f-91a4-4e6e-badf-631f8a06ec23', kind: 'brock_relay_alert',
+        data: { kind: 'undelivered', event_id: 'veneer-brock-evt-1', card_id: d.id, event_type: 'card.raised', attempts: 4, queued_behind: 1 } });
+      expect(String(pushes[0]!.data!.last_error)).toMatch(/^HTTP 503/);
+      expect(pushes[0]!.text).toContain('veneer-brock-evt-1');
+      expect(pushes[0]!.text).not.toContain(SECRET);
+      await pass(h, 1_801_000);         // attempt 5 still failing
+      await makeHealth().check();       // a restarted service does not repeat it
+      expect(pushes).toHaveLength(1);
+      respond = () => new Response('ok', { status: 200 });
+      await pass(h, 7_201_000);
+      expect(pushes).toHaveLength(2);
+      expect(pushes[1]).toMatchObject({ kind: 'brock_relay_recovered', data: { kind: 'recovered', alerted_event_id: 'veneer-brock-evt-1' } });
+      await pass(h, 60_000);
+      expect(pushes).toHaveLength(2);
+    });
+
+    it('alerts on an event dropped after 3 attempts on a 4xx', async () => {
+      respond = () => new Response('bad request', { status: 400 });
+      const h = makeHealth();
+      raise();
+      await pass(h, 0); await pass(h, 31_000);
+      expect(pushes).toHaveLength(0);
+      await pass(h, 121_000);
+      expect(pushes).toHaveLength(1);
+      expect(pushes[0]!.data).toMatchObject({ kind: 'dropped', event_id: 'veneer-brock-evt-1', attempts: 3 });
+      expect(pushes[0]!.text).toContain('DROPPED');
+    });
+
+    it('retries the alert on the next pass when the James link is down', async () => {
+      respond = () => new Response('bad request', { status: 400 });
+      const h = makeHealth();
+      raise();
+      linkDown = true;
+      await pass(h, 0); await pass(h, 31_000);
+      await expect(pass(h, 121_000)).rejects.toThrow('James link');
+      linkDown = false;
+      await h.check();
+      expect(pushes).toHaveLength(1);
+    });
+
+    it('daily check runs once from 9 AM ET and stays quiet when healthy', async () => {
+      const h = makeHealth();
+      now = Date.parse('2026-12-08T13:59:00Z'); // 8:59 AM ET
+      secrets.BROCK_RELAY_MODE = 'test';
+      await h.daily();
+      expect(pushes).toHaveLength(0);
+      now = Date.parse('2026-12-08T14:01:00Z');
+      await h.daily();
+      expect(pushes).toHaveLength(1);
+      expect(pushes[0]!.text).toMatch(/not live/);
+      await h.daily();
+      expect(pushes).toHaveLength(1);
+      secrets.BROCK_RELAY_MODE = 'live';
+      now = Date.parse('2026-12-09T14:01:00Z');
+      await h.daily();
+      expect(pushes).toHaveLength(1);
+      respond = () => new Response('down', { status: 503 });
+      raise(); await relay.tick();
+      now = Date.parse('2026-12-10T14:30:00Z');
+      await h.daily();
+      expect(pushes).toHaveLength(2);
+      expect(pushes[1]!.text).toMatch(/undelivered for over 30 minutes/);
+    });
+
+    it('test alert sends the real alert text marked TEST and touches no queue or outage state', async () => {
+      const h = makeHealth();
+      const app = express();
+      app.use('/api/james/brock', createBrockRouter(ctx, relay, (n) => secrets[n] ?? null, { fetchAttachment: async () => ({ error: 'none', status: 404 }) }, async () => {}, h));
+      const server = app.listen(0); servers.push(server);
+      await new Promise<void>((r) => server.once('listening', () => r()));
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/james/brock`;
+      secrets.BROCK_RELAY_MODE = 'off';
+      const r = await fetch(`${base}/health/test-alert`, { method: 'POST', headers: { authorization: `Bearer ${JAMES_KEY}`, 'idempotency-key': 'test-alert-0001' } });
+      expect(r.status).toBe(200);
+      const body = await r.json() as { text: string; push_id: number };
+      expect(body.text).toMatch(/^TEST ONLY/);
+      expect(pushes).toHaveLength(1);
+      expect(pushes[0]!.kind).toBe('brock_relay_alert_test');
+      expect(db.prepare('SELECT COUNT(*) n FROM brock_relay_outbox').get()).toEqual({ n: 0 });
+      expect(h.outage()).toBeNull();
+    });
   });
 });
