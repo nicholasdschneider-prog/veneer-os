@@ -87,6 +87,33 @@ describe('reconcileQuestionEvents', () => {
     expect(out.some((event) => event.type === 'tool_finished')).toBe(false);
   });
 
+  it('keeps a reveal_secret card where the tool ran, ahead of a later message in the same turn', () => {
+    const events = [
+      started('t1', 'show my password', '2026-09-12T04:40:20.000Z'),
+      final('t1', 'Here it is.', '2026-09-12T04:40:22.000Z'),
+      toolStarted('t1', 'tool-r', 'mcp__agents__reveal_secret'),
+      toolFinished('t1', 'tool-r'),
+      final('t1', 'Done.', '2026-09-12T04:41:02.000Z'),
+    ];
+    const reveal = row({
+      questions_json: JSON.stringify([
+        { id: 'q1', kind: 'reveal', question: 'Reveal X?', options: [], multi: false, secret: { name: 'X' } },
+      ]),
+      answers_json: JSON.stringify({ q1: ['shown'] }),
+    });
+
+    const out = reconcileQuestionEvents(events, [reveal]);
+
+    expect(types(out)).toEqual([
+      'turn_started',
+      'text_final',
+      'question_asked',
+      'question_answered',
+      'text_final',
+    ]);
+    expect(out.some((event) => event.type === 'tool_started')).toBe(false);
+  });
+
   it('lands the card at the end of its turn when no raw tool row is on disk', () => {
     const events = [
       started('t0', 'first', '2026-09-12T04:30:00.000Z'),

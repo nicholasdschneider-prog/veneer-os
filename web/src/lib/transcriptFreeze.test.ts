@@ -105,3 +105,44 @@ describe('selective transcript freezing', () => {
     expect(appended[1]?.key).toBe(initial[1]?.key);
   });
 });
+
+function reveal(
+  key: string,
+  status: 'pending' | 'answered' | 'expired' | 'dismissed',
+  answer?: string,
+): ActivityRenderItem {
+  return {
+    kind: 'question',
+    key,
+    requestId: key,
+    questions: [{ id: 'q1', kind: 'reveal', question: 'Reveal it?', options: [], multi: false, secret: { name: 'X' } }],
+    status,
+    answers: answer ? { q1: [answer] } : {},
+  } as unknown as ActivityRenderItem;
+}
+
+describe('reveal cards survive transcript freezing', () => {
+  it('keeps a shown reveal card mounted under its live key when a later message follows', () => {
+    const segments = segmentFrozenTranscript([
+      user('ask'),
+      reveal('q-r1', 'answered', 'shown'),
+      assistant('after', 'Done.'),
+    ]);
+    expect(segments.map((segment) => segment.kind)).toEqual(['static', 'live-reveal', 'static']);
+    // Same key as the live row, so React keeps the card (and a revealed value) mounted.
+    expect(segments[1]).toMatchObject({ key: 'q-r1', item: { key: 'q-r1' } });
+  });
+
+  it('keeps a pending reveal card mounted', () => {
+    expect(segmentFrozenTranscript([reveal('q-r2', 'pending')]).map((segment) => segment.kind)).toEqual(['live-reveal']);
+  });
+
+  it('freezes dismissed and expired reveal cards', () => {
+    const segments = segmentFrozenTranscript([
+      reveal('a', 'dismissed'),
+      reveal('b', 'expired'),
+      reveal('c', 'answered', 'dismissed'),
+    ]);
+    expect(segments.map((segment) => segment.kind)).toEqual(['static']);
+  });
+});

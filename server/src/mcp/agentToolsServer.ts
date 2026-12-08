@@ -11,6 +11,7 @@ import {
   CONVERSATION_DISCOVERY_TOOL_DEFINITIONS,
 } from './conversationDiscoveryTools.js';
 import { summarizeConversation } from './conversationSummary.js';
+import { REVEAL_SECRET_DESCRIPTION, revealSecretResult } from './revealSecretOutcome.js';
 import { callProjectTool, PROJECT_TOOL_DEFINITIONS } from './projectTools.js';
 import { callProjectSettingsTool, PROJECT_SETTINGS_TOOL } from './projectSettingsTool.js';
 import { callRenameConversationTool, RENAME_CONVERSATION_TOOL } from './renameConversationTool.js';
@@ -797,7 +798,7 @@ const TOOLS: ToolDef[] = [
   {
     name: 'reveal_secret',
     description:
-      'Show a Doppler secret value to the user on their screen only. You never receive the value. Use when the user asks to see or copy a secret. A card appears in THIS chat with a Reveal button; only they can read what it shows. Blocks until the user reveals it, dismisses the card, or the request times out.',
+      REVEAL_SECRET_DESCRIPTION,
     inputSchema: {
       type: 'object',
       properties: {
@@ -2020,12 +2021,11 @@ async function callTool(
       })) as { questionId: string; project?: string | null; config?: string | null };
       const outcome = await awaitQuestion(convPath, asked.questionId);
       // Only ever a status: the value is delivered to the user's browser alone.
-      const result = {
-        status: outcome.status === 'answered' && outcome.answer === 'shown' ? 'shown' : 'dismissed',
+      const result = revealSecretResult(outcome, {
         name: secretName,
-        project: asked.project ?? null,
-        config: asked.config ?? null,
-      };
+        project: asked.project,
+        config: asked.config,
+      });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }
     return { content: [{ type: 'text', text: `Unknown tool: ${name}` }], isError: true };

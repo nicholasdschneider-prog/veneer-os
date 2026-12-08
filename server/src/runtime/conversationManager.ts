@@ -513,7 +513,11 @@ function durableQuestionEvents(row: QuestionRow): ConversationEvent[] {
 }
 
 /** MCP tools whose raw tool rows are replaced by a durable question card. */
-const QUESTION_TOOL_NAMES = new Set(['mcp__agents__ask_user', 'mcp__agents__request_secret']);
+const QUESTION_TOOL_NAMES = new Set([
+  'mcp__agents__ask_user',
+  'mcp__agents__request_secret',
+  'mcp__agents__reveal_secret',
+]);
 
 /**
  * sqlite `datetime('now')` writes `YYYY-MM-DD HH:MM:SS` with no zone and no
