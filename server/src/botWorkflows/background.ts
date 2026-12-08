@@ -1,6 +1,6 @@
 import type { AppContext } from '../context.js';
 import { startWebLoopMetrics } from '../ops/webLoopMetrics.js';
-import { createWebOperationMetrics, type WebOperationMetrics } from '../ops/webOperationMetrics.js';
+import { sharedWebOperationMetrics, type WebOperationMetrics } from '../ops/webOperationMetrics.js';
 import { tickRoutines } from './routines.js';
 import { createBotService } from '../bots/service.js';
 import { tickSearch } from './search.js';
@@ -15,7 +15,7 @@ import crypto from 'node:crypto';
 import { readSecretValue } from '../secrets/readSecret.js';
 import { masterCalendarFor } from '../masterCalendar/instance.js';
 import { createCalendarPushWorker } from '../masterCalendar/push.js';
-export function startBotWorkflows(ctx: AppContext, metrics: WebOperationMetrics = createWebOperationMetrics()) {
+export function startBotWorkflows(ctx: AppContext, metrics: WebOperationMetrics = sharedWebOperationMetrics()) {
   const stopReminders=startCalendarReminderWorker(ctx);
   const stopLoopMetrics = startWebLoopMetrics(ctx.config.dataDir, metrics);
   // Read-only OrderOps mirror for tickets owned inside Veneer (Miles pilot); paces itself to every two minutes.

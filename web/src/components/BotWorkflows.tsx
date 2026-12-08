@@ -832,7 +832,7 @@ export function WorkspaceSearch() {
     };
   }, []);
   useEffect(() => {
-    if (!open || query.trim().length < 2) {
+    if (!open || query.trim().length < 3) {
       setResults([]);
       return;
     }
@@ -914,7 +914,7 @@ export function WorkspaceSearch() {
             </li>
           ))}
         </ul>
-        {!loading && !error && query.trim().length >= 2 && !results.length && (
+        {!loading && !error && query.trim().length >= 3 && !results.length && (
           <p>No matches in indexed work.</p>
         )}
         <div className="flex justify-between">

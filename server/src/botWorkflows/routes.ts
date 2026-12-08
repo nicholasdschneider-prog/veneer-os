@@ -25,6 +25,7 @@ import {
   subscribeDevice,
 } from './notifications.js';
 import { searchWork } from './search.js';
+import { sharedWebOperationMetrics } from '../ops/webOperationMetrics.js';
 import {
   templateDraft,
   saveTemplate,
@@ -68,7 +69,7 @@ export function createBotWorkflowsRouter(ctx: AppContext) {
   router.get(
     '/search',
     run((req, res) => {
-      const q = z.string().trim().min(2).max(200).parse(req.query.q);
+      const q = z.string().trim().min(3).max(200).parse(req.query.q);
       const offset = z.coerce
         .number()
         .int()
@@ -76,7 +77,7 @@ export function createBotWorkflowsRouter(ctx: AppContext) {
         .max(10000)
         .default(0)
         .parse(req.query.offset);
-      res.json(searchWork(ctx, req.user!, q, offset, req.agentConversationId));
+      res.json(sharedWebOperationMetrics().measure('search_query', () => searchWork(ctx, req.user!, q, offset, req.agentConversationId)));
     }),
   );
   router.get(

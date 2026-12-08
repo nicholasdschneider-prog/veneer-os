@@ -149,6 +149,22 @@ export async function tickSearch(ctx: AppContext) {
       `#/huddles/${m.huddle_id}?message=${m.id}`,
     );
 }
+/**
+ * Most FTS candidates a single search ranks before access checks. Broad terms
+ * match hundreds of thousands of documents; joining all of them blocked the web
+ * process for minutes on 2026-12-08, so ranking stays bounded.
+ */
+export const SEARCH_CANDIDATE_CAP = 1500;
+/** FTS prefix tokens shorter than this match most of the index and are dropped. */
+export const SEARCH_MIN_TOKEN = 3;
+const PAGE = 30;
+
+/**
+ * Runs on the web process's only thread, so every step must stay cheap:
+ * 1. rank candidate rowids from the FTS index alone (no document bodies read);
+ * 2. apply access scope to at most SEARCH_CANDIDATE_CAP candidates, rowids only;
+ * 3. read bodies and titles for the one page actually returned.
+ */
 export function searchWork(
   ctx: AppContext,
   user: UserRow,
@@ -156,8 +172,10 @@ export function searchWork(
   offset = 0,
   source?: string,
 ) {
-  const words = query.match(/[\p{L}\p{N}_]+/gu)?.slice(0, 12) ?? [];
-  if (!words.length) return { results: [], hasMore: false, indexing: 0 };
+  const words = (query.match(/[\p{L}\p{N}_]+/gu) ?? [])
+    .filter((t) => [...t].length >= SEARCH_MIN_TOKEN)
+    .slice(0, 12);
+  if (!words.length) return { results: [], hasMore: false, indexing: 0, truncated: false };
   const match = words
     .map((t) => '"' + t.replaceAll('"', '""') + '"*')
     .join(' AND ');
@@ -165,20 +183,41 @@ export function searchWork(
     ? ` AND (s.kind<>'huddle' OR EXISTS(SELECT 1 FROM huddle_messages hm JOIN huddle_members mem ON mem.huddle_id=hm.huddle_id WHERE 'huddle:'||hm.id=s.id AND mem.conversation_id='${source.replaceAll("'", "''")}'))`
     : '';
   const scope = `(c.visibility='team' OR c.user_id=${user.id}) AND ${businessScopeSql(user)} AND ${businessAgentSql(ctx.db, source)}`;
-  const rows = ctx.db
-    .prepare(
-      `SELECT s.id,s.kind,s.body,s.at,s.href,c.id AS conversation_id,c.title FROM bot_search_fts f JOIN bot_search_documents s ON s.rowid=f.rowid JOIN conversations c ON c.id=s.conversation_id WHERE bot_search_fts MATCH ? AND ${scope}${agentHuddle} ORDER BY rank,s.at DESC LIMIT 31 OFFSET ?`,
-    )
-    .all(match, offset) as {
-    id: string;
-    kind: string;
-    body: string;
-    at: string;
-    href: string;
-    conversation_id: string;
-    title: string;
-  }[];
-  const results = rows.slice(0, 30).map(({ body, ...r }) => {
+  // Ties break on newest rowid, so paging is stable.
+  const candidates = (
+    ctx.db
+      .prepare(
+        'SELECT rowid AS rid FROM bot_search_fts WHERE bot_search_fts MATCH ? ORDER BY rank, rowid DESC LIMIT ?',
+      )
+      .all(match, SEARCH_CANDIDATE_CAP) as { rid: number }[]
+  ).map((r) => r.rid);
+  const truncated = candidates.length >= SEARCH_CANDIDATE_CAP;
+  if (!candidates.length) return { results: [], hasMore: false, indexing: indexingCount(ctx, scope), truncated };
+  // json_each keeps candidate rank order in its key; only rowids leave this step.
+  const page = (
+    ctx.db
+      .prepare(
+        `SELECT s.rowid AS rid FROM json_each(?) j JOIN bot_search_documents s ON s.rowid=j.value JOIN conversations c ON c.id=s.conversation_id WHERE ${scope}${agentHuddle} ORDER BY j.key LIMIT ? OFFSET ?`,
+      )
+      .all(JSON.stringify(candidates), PAGE + 1, offset) as { rid: number }[]
+  ).map((r) => r.rid);
+  const shown = page.slice(0, PAGE);
+  const rows = shown.length
+    ? (ctx.db
+        .prepare(
+          `SELECT s.id,s.kind,s.body,s.at,s.href,c.id AS conversation_id,c.title FROM json_each(?) j JOIN bot_search_documents s ON s.rowid=j.value JOIN conversations c ON c.id=s.conversation_id ORDER BY j.key`,
+        )
+        .all(JSON.stringify(shown)) as {
+        id: string;
+        kind: string;
+        body: string;
+        at: string;
+        href: string;
+        conversation_id: string;
+        title: string;
+      }[])
+    : [];
+  const results = rows.map(({ body, ...r }) => {
     const start = Math.max(
       0,
       body.toLowerCase().indexOf(words[0]!.toLowerCase()) - 90,
@@ -191,12 +230,15 @@ export function searchWork(
         (start + 320 < body.length ? '…' : ''),
     };
   });
-  const indexing = (
+  return { results, hasMore: page.length > PAGE, indexing: indexingCount(ctx, scope), truncated };
+}
+
+function indexingCount(ctx: AppContext, scope: string) {
+  return (
     ctx.db
       .prepare(
         `SELECT count(*) AS n FROM conversations c LEFT JOIN bot_search_progress p ON p.conversation_id=c.id WHERE ${scope} AND (p.conversation_id IS NULL OR p.indexed_activity_at<c.last_active_at)`,
       )
       .get() as { n: number }
   ).n;
-  return { results, hasMore: rows.length > 30, indexing };
 }

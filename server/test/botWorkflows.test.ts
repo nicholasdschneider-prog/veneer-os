@@ -22,6 +22,7 @@ import {
   indexDocument,
   indexConversation,
   searchWork,
+  SEARCH_CANDIDATE_CAP,
 } from '../src/botWorkflows/search.js';
 import {
   saveTemplate,
@@ -261,6 +262,35 @@ describe('Bot workflows', () => {
       "UPDATE conversations SET visibility='private',user_id=2 WHERE id='a'",
     ).run();
     expect(searchWork(ctx, user, 'PDWALC').results).toEqual([]);
+  });
+  it('ranks from the index alone, pages stably, and bounds broad searches', () => {
+    // Stronger matches (more occurrences) rank first; equal ranks break on newest rowid.
+    indexDocument(ctx, 'weak', 'a', 'assistant', 'widget once', '2026-09-22T12:00:00Z', '#/w');
+    indexDocument(ctx, 'strong', 'a', 'assistant', 'widget widget widget', '2026-09-22T12:00:00Z', '#/s');
+    expect(searchWork(ctx, user, 'widget').results.map((r) => r.id)).toEqual(['strong', 'weak']);
+    // Hidden candidates never consume page slots.
+    indexDocument(ctx, 'hidden', 'b', 'assistant', 'widget widget widget widget', '2026-09-22T12:00:00Z', '#/h');
+    expect(searchWork(ctx, user, 'widget').results.map((r) => r.id)).toEqual(['strong', 'weak']);
+    const insert = db.transaction(() => {
+      for (let i = 0; i < SEARCH_CANDIDATE_CAP + 40; i++)
+        indexDocument(ctx, `bulk${i}`, 'a', 'assistant', `gadget number ${i}`, '2026-09-22T12:00:00Z', `#/g${i}`);
+    });
+    insert();
+    const first = searchWork(ctx, user, 'gadget');
+    expect(first.results).toHaveLength(30);
+    expect(first.hasMore).toBe(true);
+    expect(first.truncated).toBe(true);
+    const second = searchWork(ctx, user, 'gadget', 30);
+    expect(second.results.map((r) => r.id)).not.toContain(first.results[0]!.id);
+    expect(new Set([...first.results, ...second.results].map((r) => r.id)).size).toBe(60);
+    // Paging never reaches past the candidate cap.
+    expect(searchWork(ctx, user, 'gadget', SEARCH_CANDIDATE_CAP).results).toEqual([]);
+    expect(searchWork(ctx, user, 'widget').truncated).toBe(false);
+  });
+  it('drops one- and two-character prefix tokens that would match most of the index', () => {
+    indexDocument(ctx, 'one', 'a', 'assistant', 'Order AB PDWALC shipped', '2026-09-22T12:00:00Z', '#/1');
+    expect(searchWork(ctx, user, 'a b')).toMatchObject({ results: [], hasMore: false });
+    expect(searchWork(ctx, user, 'ab PDWALC').results.map((r) => r.id)).toEqual(['one']);
   });
   it('indexes only visible human and assistant text, excluding tool/credential payloads', async () => {
     vi.mocked(ctx.manager.searchableEvents).mockResolvedValue([
