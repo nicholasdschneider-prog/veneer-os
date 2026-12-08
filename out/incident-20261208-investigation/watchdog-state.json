@@ -1,0 +1,12 @@
+[
+  {
+    "singleton": 1,
+    "conversation_id": "555cb2fd-f3d4-410c-9720-8290fd8d45f5",
+    "owner_id": 1,
+    "incident": null,
+    "bad_samples": 2,
+    "good_samples": 0,
+    "last_notice_ms": 1794319680706,
+    "last_sample_ms": 1796753143315
+  }
+]

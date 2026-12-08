@@ -1,0 +1,56 @@
+{
+  "conversation_candidates": [
+    {
+      "id": 6,
+      "parent": 0,
+      "notused": 216,
+      "detail": "SCAN c"
+    },
+    {
+      "id": 8,
+      "parent": 0,
+      "notused": 47,
+      "detail": "SEARCH p USING INDEX sqlite_autoindex_bot_search_progress_1 (conversation_id=?) LEFT-JOIN"
+    },
+    {
+      "id": 35,
+      "parent": 0,
+      "notused": 0,
+      "detail": "USE TEMP B-TREE FOR ORDER BY"
+    }
+  ],
+  "decision_candidates": [
+    {
+      "id": 4,
+      "parent": 0,
+      "notused": 216,
+      "detail": "SCAN d"
+    },
+    {
+      "id": 6,
+      "parent": 0,
+      "notused": 46,
+      "detail": "SEARCH s USING INDEX sqlite_autoindex_bot_search_documents_1 (id=?) LEFT-JOIN"
+    }
+  ],
+  "huddle_candidates": [
+    {
+      "id": 5,
+      "parent": 0,
+      "notused": 216,
+      "detail": "SCAN m"
+    },
+    {
+      "id": 7,
+      "parent": 0,
+      "notused": 46,
+      "detail": "SEARCH h USING INDEX sqlite_autoindex_huddles_1 (id=?)"
+    },
+    {
+      "id": 12,
+      "parent": 0,
+      "notused": 44,
+      "detail": "SEARCH s USING COVERING INDEX sqlite_autoindex_bot_search_documents_1 (id=?) LEFT-JOIN"
+    }
+  ]
+}

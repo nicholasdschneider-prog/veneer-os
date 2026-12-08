@@ -1,0 +1,14 @@
+[
+  {
+    "source": "/Users/archerclawdington/Documents/Codex/2026-09-25/i-accidentally-broke-veneer-os-need/incident-20261208/web-sample.txt",
+    "copy": "/Users/archerclawdington/veneer-os/out/incident-20261208-investigation/web-sample.txt",
+    "bytes": 95774,
+    "sha256": "453e9dbed985cff6b00529fb9e6649d039ca0e6d049229ef0455ae1e490f5bb5"
+  },
+  {
+    "source": "/Users/archerclawdington/Documents/Codex/2026-09-25/i-accidentally-broke-veneer-os-need/incident-20261208/recovery.json",
+    "copy": "/Users/archerclawdington/veneer-os/out/incident-20261208-investigation/recovery.json",
+    "bytes": 957,
+    "sha256": "a8491fdb61aa2b2945472ead709249f5b27762647bd17aa56b7edf3b64391545"
+  }
+]

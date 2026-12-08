@@ -1,0 +1,30 @@
+{
+  "limitation": "EXPLAIN only; representative ownership scope, omits business/focus/huddle predicates and does not establish incident terms or caller. Query not executed.",
+  "query": "SELECT s.id,s.kind,s.body,s.at,s.href,c.id AS conversation_id,c.title FROM bot_search_fts f JOIN bot_search_documents s ON s.rowid=f.rowid JOIN conversations c ON c.id=s.conversation_id WHERE bot_search_fts MATCH ? AND (c.visibility='team' OR c.user_id=1) ORDER BY rank,s.at DESC LIMIT 31 OFFSET ?",
+  "plan": [
+    {
+      "id": 11,
+      "parent": 0,
+      "notused": 156,
+      "detail": "SCAN f VIRTUAL TABLE INDEX 0:M1"
+    },
+    {
+      "id": 16,
+      "parent": 0,
+      "notused": 45,
+      "detail": "SEARCH s USING INTEGER PRIMARY KEY (rowid=?)"
+    },
+    {
+      "id": 19,
+      "parent": 0,
+      "notused": 46,
+      "detail": "SEARCH c USING INDEX sqlite_autoindex_conversations_1 (id=?)"
+    },
+    {
+      "id": 44,
+      "parent": 0,
+      "notused": 0,
+      "detail": "USE TEMP B-TREE FOR ORDER BY"
+    }
+  ]
+}

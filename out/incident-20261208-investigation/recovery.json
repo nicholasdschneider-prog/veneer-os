@@ -1,0 +1,17 @@
+{
+  "summary": "Dec8 13:00EST outage recovered. SSD mounted and runnerPID692 healthy; webPID73757 localhealth timedout repeatedly5/8sec, tunneloriginresets. Native sample shows mainthread blocked in better-sqlite3 Statement::JS_all/sqlite3_step reading overflow pages; priorloopdelay1974ms. Captured incident-20261208/web-sample.txt. Emergency requested by Nick: approved restart script webonly drained but failed20sec timeout. Exact verified webPID73757 force-stopped after failure; supervisorrespawned32461. Runner692 untouched, no agentkills/replay. New webhealth200 and runnerRPC2007ms. Need platformowner investigate blockingquery and shutdownfailure; this is recovery, NOT durable queryfix. Please take ownership or route to existing performance owner and avoid concurrent restarts.",
+  "checks": [
+    {
+      "status": 200,
+      "ms": 783
+    },
+    {
+      "status": 200,
+      "ms": 425
+    },
+    {
+      "status": 200,
+      "ms": 4
+    }
+  ]
+}
