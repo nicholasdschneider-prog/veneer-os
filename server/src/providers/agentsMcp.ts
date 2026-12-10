@@ -20,8 +20,8 @@ export const VENEER_BROWSER_PROXY_PATH = path.join(
   'veneerBrowserProxy.js',
 );
 
-/** Built stdio wrapper that runs the pinned mcp-remote and opts the server out
- * of Codex's tool-catalog cache (see mcp/mcpRemoteBridge.ts). */
+/** Built stdio bridge that speaks streamable HTTP to a headered remote server
+ * and opts it out of Codex's tool-catalog cache (see mcp/mcpRemoteBridge.ts). */
 export const MCP_REMOTE_BRIDGE_PATH = path.join(
   path.dirname(fileURLToPath(import.meta.url)),
   '..',
@@ -84,10 +84,10 @@ export function readAllMcpServers(mcpConfigPath: string | null | undefined): Lif
  * Remote servers: Codex speaks streamable HTTP via `url` but has no arbitrary
  * `http_headers` support (verified 0.144.4: the key is silently ignored; only
  * bearer_token_env_var exists) — so servers that need headers are wrapped in
- * an `mcp-remote` stdio proxy, with header VALUES riding in env (mcp-remote
- * interpolates ${VAR}) so secrets stay out of argv. That proxy runs from the
- * pinned local install through mcpRemoteBridge, which also keeps Codex from
- * binding cached tools before the bridge has a live client. The built-in
+ * our stdio bridge (mcpRemoteBridge, one process, no mcp-remote child), with
+ * header VALUES riding in env (the bridge interpolates ${VAR}) so secrets stay
+ * out of argv. The bridge also keeps Codex from binding cached tools before it
+ * has a live client. The built-in
  * `veneer_browser` server is the exception: it goes through our own stdio
  * proxy so the agent token is re-read per request instead of frozen with the
  * thread.
