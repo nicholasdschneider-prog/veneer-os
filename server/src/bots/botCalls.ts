@@ -89,15 +89,29 @@ export function botCalls(ctx: Ctx, user: UserRow) {
       ON CONFLICT(user_id,decision_id) DO UPDATE SET state='ringing',attempts=attempts+?,ring_started_ms=excluded.ring_started_ms,pushed=0`).run(user.id, decisionId, now, Number(attempt));
     return ringRow(decisionId)!;
   };
-  /** Keep, end or start this person's one ring. Safe to call from every poll and from the background pass. */
-  const advance = (now = Date.now()): Ring | null => db.transaction(() => {
+  const ringingRow = () => db.prepare("SELECT * FROM bot_call_rings WHERE user_id=? AND state='ringing'").get(user.id) as RingRow | undefined;
+  const escalatedWaiting = () => !!db.prepare("SELECT 1 FROM bot_call_rings WHERE user_id=? AND escalated=1 AND state<>'stopped'").get(user.id);
+  /** Read-only: false only when this person surely cannot be rung right now. */
+  const mayRing = (now: number) => {
+    const s = db.prepare('SELECT * FROM bot_call_settings WHERE user_id=?').get(user.id) as SettingsRow | undefined;
+    if (!s || ringingRow()) return true;
+    if (dndActive(s, now) || onCall() || (!enabledBots().size && !escalatedWaiting())) return false;
+    if (!inCallWindow(s, now) && now - s.active_ms > ACTIVE_MS) return false;
+    const lastCall = (db.prepare('SELECT max(ended_ms) AS at FROM voice_sessions WHERE user_id=?').get(user.id) as { at: number | null }).at ?? 0;
+    return now - Math.max(s.idle_ms, lastCall) >= PAUSE_MS;
+  };
+  /** Keep, end or start this person's one ring. Safe to call from every poll and from the background pass.
+   * The question line is read before the write transaction: it scans many decisions, and holding
+   * the database write lock meanwhile stalls every bot. The transaction re-checks what it acts on. */
+  const advance = (now = Date.now()): Ring | null => {
+    const prepared = mayRing(now) ? answerable() : undefined;
+    return db.transaction(() => {
     const s = row();
     const bots = enabledBots();
     const busy = onCall();
-    const ringing = db.prepare("SELECT * FROM bot_call_rings WHERE user_id=? AND state='ringing'").get(user.id) as RingRow | undefined;
-    const escalatedWaiting = () => !!db.prepare("SELECT 1 FROM bot_call_rings WHERE user_id=? AND escalated=1 AND state<>'stopped'").get(user.id);
+    const ringing = ringingRow();
     if (!ringing && (dndActive(s, now) || busy || (!bots.size && !escalatedWaiting()))) return null;
-    const line = answerable();
+    const line = prepared ?? answerable();
     if (ringing) {
       const d = line.find(q => q.id === ringing.decision_id);
       if (d && (bots.has(d.conversation_id) || ringing.escalated) && !dndActive(s, now) && !busy && now - ringing.ring_started_ms < RING_MS) return view(ringing, d, now);
@@ -112,10 +126,13 @@ export function botCalls(ctx: Ctx, user: UserRow) {
       const r = rings.get(d.id);
       // An escalated question rings once even when this person never turned calls on for its bot.
       if (!bots.has(d.conversation_id) && !r?.escalated) return false;
-      return !r || (r.state !== 'stopped' && r.next_attempt_ms <= now);
+      if (r && (r.state === 'stopped' || r.next_attempt_ms > now)) return false;
+      // The line was read before this transaction; never ring a question answered since.
+      return (db.prepare('SELECT state FROM bot_decisions WHERE id=?').get(d.id) as { state: string } | undefined)?.state === 'needs_input';
     });
     return next ? view(startRing(next.id, now, true), next, now) : null;
-  })();
+    })();
+  };
   const bots = () => {
     const service = createBotService(db);
     const enabled = enabledBots();

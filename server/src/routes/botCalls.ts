@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { AppContext } from '../context.js';
 import { botCalls, startPhoneCall } from '../bots/botCalls.js';
 import { archerOwner, ARCHER_CHAT } from '../bots/outboundCalls.js';
+import { sharedWebOperationMetrics } from '../ops/webOperationMetrics.js';
 
 const decision = z.object({ decisionId: z.string().min(1).max(200) }).strict();
 /** Personal ring state and call preferences. Nothing here answers or changes a decision. */
@@ -28,7 +29,7 @@ export function createBotCallsRouter(ctx: AppContext) {
     ctx.db.prepare('INSERT INTO bot_outbound_policy VALUES(?,?,?) ON CONFLICT(user_id,conversation_id) DO UPDATE SET enabled=excluded.enabled').run(req.user!.id,ARCHER_CHAT,Number(enabled));
     return {enabled,conversationId:ARCHER_CHAT, note:'Archer can call about his authorized work. Calls remain normal conversations; they grant no business approval.'};
   }));
-  router.post('/poll', run(req => botCalls(ctx, req.user!).poll(z.object({ active: z.boolean() }).strict().parse(req.body).active)));
+  router.post('/poll', run(req => sharedWebOperationMetrics().measure('bot_calls_poll', () => botCalls(ctx, req.user!).poll(z.object({ active: z.boolean() }).strict().parse(req.body).active))));
   router.post('/answer', run(req => botCalls(ctx, req.user!).answer(decision.parse(req.body).decisionId)));
   router.post('/decline', run(req => { botCalls(ctx, req.user!).decline(decision.parse(req.body).decisionId); return { ok: true }; }));
   router.post('/ring', run(req => ({ ring: botCalls(ctx, req.user!).ring(decision.parse(req.body).decisionId) })));

@@ -67,13 +67,25 @@ describe('global question line and hotline',()=>{
   const result=line.snapshot();
   expect(result.decisions).toHaveLength(2);
   expect(result.decisions.map(d=>d.conversation_id)).toEqual(['a','b']);
-  // Compare against the original all-decision projection used for rotation.
+  // Rotation reads only answered or served decisions of bots that are waiting,
+  // in the original all-decision projection's order.
   const all=service.list({user});
-  expect(service.questionLineData({user}).history).toEqual(all.map(d=>({id:d.id,conversation_id:d.conversation_id})));
+  expect(service.questionLineData({user}).history).toEqual(all.filter(d=>[a.id,b.id].includes(d.id)).map(d=>({id:d.id,conversation_id:d.conversation_id})));
   expect(service.questionLineData({user}).waiting).toEqual(all.filter(d=>d.state==='needs_input'));
   db.prepare('UPDATE users SET status=\'disabled\' WHERE id=1').run();
   expect(line.snapshot().decisions).toEqual([]);
   expect(line.snapshot().sleeping).toEqual([]);
+ });
+ it('reads rotation history only for waiting bots without changing the order',()=>{
+  const b=raise('b','old-b'),a=raise('a','old-a'),c=raise('c','old-c');raise('a','unanswered-history-a');
+  service.choose({user},b.id,1,'answer','use','','this_case');
+  service.choose({user},a.id,1,'answer','use','','this_case');
+  service.choose({user},c.id,1,'answer','use','','this_case');
+  raise('b','waiting-b');raise('a','waiting-a');
+  // The same order the full-history read produced before (checked against it).
+  expect(questionLine(ctx,user).snapshot().decisions.map(d=>d.conversation_id)).toEqual(['b','a','a']);
+  const data=service.questionLineData({user});
+  expect(data.history.map(d=>d.id).sort()).toEqual([a.id,b.id].sort());
  });
  it('does not turn skipping into native defer and supports out-of-order selection',()=>{
   const a=raise('a','a'),b=raise('b','b');const h=new QuestionHotline(ctx,1);h.navigate('select',b.id);h.navigate('skip');

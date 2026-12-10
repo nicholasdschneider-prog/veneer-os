@@ -12,7 +12,9 @@ export function startWebLoopMetrics(dataDir: string, operations: WebOperationMet
   const publish = async () => {
     if (busy || stopped) return;
     busy = true;
-    const value = { pid: process.pid, at: Date.now(), delayMs: Number((histogram.percentile(99) / 1e6).toFixed(1)), operations: operations.snapshot() };
+    const value = { pid: process.pid, at: Date.now(), delayMs: Number((histogram.percentile(99) / 1e6).toFixed(1)),
+      // p99 hides a single multi-second block among ~1,500 timer samples.
+      maxDelayMs: Number((histogram.max / 1e6).toFixed(1)), operations: operations.snapshot() };
     histogram.reset();
     try {
       await fs.mkdir(dir, { recursive: true, mode: 0o700 });

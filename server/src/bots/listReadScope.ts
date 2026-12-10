@@ -4,7 +4,8 @@ import type Database from 'better-sqlite3';
  * request, so changed membership, evidence or decision state is always fresh.
  * Existing access helpers use this handle too, without duplicating their rules. */
 export function listReadScope(source: Database.Database) {
-  let reads: Map<string, unknown> | null = null;
+  // Keyed per statement, so a long SQL text is never re-hashed on each read.
+  let reads: Map<Database.Statement, Map<string, unknown>> | null = null;
   let statements: Map<string, Database.Statement> | null = null;
   const db = new Proxy(source, {
     get(target, property) {
@@ -25,9 +26,11 @@ export function listReadScope(source: Database.Database) {
         return new Proxy(statement, {
           get(stmt, method) {
             if (method === 'get' || method === 'all') return (...args: unknown[]) => {
-              const key = JSON.stringify([sql, method, args]);
-              if (!reads!.has(key)) reads!.set(key, stmt[method](...args));
-              return reads!.get(key);
+              let cached = reads!.get(stmt);
+              if (!cached) { cached = new Map(); reads!.set(stmt, cached); }
+              const key = method + JSON.stringify(args);
+              if (!cached.has(key)) cached.set(key, stmt[method](...args));
+              return cached.get(key);
             };
             const value = Reflect.get(stmt, method, stmt);
             return typeof value === 'function' ? value.bind(stmt) : value;

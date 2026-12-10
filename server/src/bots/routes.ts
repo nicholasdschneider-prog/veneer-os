@@ -18,6 +18,7 @@ import { z } from 'zod';
 import type { AppContext } from '../context.js';
 import type { ConversationRow, UserRow } from '../db/db.js';
 import { BotError, createBotService, proposalInputSchema, validateDecisionChoices, validateDecisionEvidence } from './service.js';
+import { sharedWebOperationMetrics } from '../ops/webOperationMetrics.js';
 
 /** Appended to every refused raise so the bot can never mistake a failure for a pending card. */
 export const NO_CARD_CREATED = ' NO CARD WAS CREATED: nothing is waiting for a human. Fix what is named above and call raise_decision again now; until a call returns a decision id, never tell a customer or teammate that approval is pending.';
@@ -123,8 +124,11 @@ export function createBotsRouter(ctx: AppContext, deps: { evidenceFetchers?: Evi
       // One chat's own questions, for the conversation page's poller: the full
       // list is over a megabyte and was being fetched every few seconds.
       const conversation = typeof req.query.conversation === 'string' && req.query.conversation ? req.query.conversation : null;
-      const allDecisions = s.list(a, 'all', conversation ?? undefined);
-      const decisions = s.filterList(a, allDecisions, String(req.query.filter ?? 'all')).filter(d => inTeam(d.conversation_id));
+      // The bot dock only needs the roster, whose badges read waiting and blocked
+      // questions alone: skip building views of every past decision.
+      const roster = req.query.view === 'roster' && !conversation;
+      const allDecisions = sharedWebOperationMetrics().measure('bots_list', () => roster ? s.listInStates(a, ['needs_input', 'blocked']) : s.list(a, 'all', conversation ?? undefined));
+      const decisions = roster ? [] : s.filterList(a, allDecisions, String(req.query.filter ?? 'all')).filter(d => inTeam(d.conversation_id));
       if (conversation) {
         res.json({ bots: [], decisions, approvers: [], teams: teams.list(a) });
         return;
@@ -199,8 +203,7 @@ export function createBotsRouter(ctx: AppContext, deps: { evidenceFetchers?: Evi
             .filter((user) => canViewConversation(user, ownerChat, ctx.db))
             .map((user) => ({ id: user.id, name: user.display_name }))
         : [];
-      // The bot dock only needs the roster: skip the multi-megabyte decision list.
-      if (req.query.view === 'roster') {
+      if (roster) {
         res.json({ bots, decisions: [], approvers: [], teams: teams.list(a) });
         return;
       }

@@ -762,6 +762,9 @@ export function createBotService(source: Database.Database) {
     if (conversationId) { clauses.push('conversation_id=?'); args.push(conversationId); }
     const rows = db.prepare(`SELECT * FROM bot_decisions ${clauses.length ? 'WHERE ' + clauses.join(' AND ') : ''}
       ORDER BY created_at DESC,id`).all(...args) as Decision[];
+    return admitRows(actor, rows, filter, visit);
+  }
+  function admitRows(actor: Actor, rows: Decision[], filter = 'all', visit?: (d: Decision) => void) {
     return rows.filter(d => {
       try {
         // Keep the complete existing evidence and access validation. Avoid the
@@ -813,16 +816,35 @@ export function createBotService(source: Database.Database) {
         return decisions;
       });
     },
+    /** The same validated views as list(), restricted to the given states. */
+    listInStates(actor: Actor, states: Decision['state'][]) {
+      return listScope(() => {
+        const decisions: ReturnType<typeof view>[] = [];
+        for (const state of states) listRows(actor, 'all', state, undefined, d => decisions.push(view(actor, d)));
+        return decisions;
+      });
+    },
     filterList(actor: Actor, decisions: ReturnType<typeof view>[], filter: string) {
       return listScope(() => decisions.filter(d => matchesFilter(actor, d, filter)));
     },
     questionLineData(actor: Actor) {
-      return listScope(() => ({
+      return listScope(() => {
         // Historical decisions still determine fair bot rotation, but need no
         // answer bridge, reply state, image metadata or other expensive views.
-        history: listRows(actor).map(d => ({ id: d.id, conversation_id: d.conversation_id })),
-        waiting: listRows(actor, 'all', 'needs_input').map(d => view(actor, d)),
-      }));
+        // Only waiting bots are ordered, and only a decision with an answer or a
+        // served position for this person moves its bot's turn, so history reads
+        // just those rows; the full table is polled every few seconds per tab.
+        const waiting = listRows(actor, 'all', 'needs_input').map(d => view(actor, d));
+        const bots = [...new Set(waiting.map(d => d.conversation_id))];
+        const history = bots.length
+          ? admitRows(actor, db.prepare(`SELECT * FROM bot_decisions d WHERE d.conversation_id IN (SELECT value FROM json_each(?))
+              AND (EXISTS(SELECT 1 FROM bot_decision_events e WHERE e.decision_id=d.id AND e.kind='answered')
+                OR EXISTS(SELECT 1 FROM question_line_positions q WHERE q.decision_id=d.id AND q.user_id=?))
+              ORDER BY d.created_at DESC,d.id`).all(JSON.stringify(bots), actor.user.id) as Decision[])
+              .map(d => ({ id: d.id, conversation_id: d.conversation_id }))
+          : [];
+        return { history, waiting };
+      });
     },
     /** Read-only overview for the owner's chief of staff bot: other bots'
      * unanswered questions that its owner could answer. It reveals nothing the

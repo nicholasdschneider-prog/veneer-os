@@ -24,7 +24,7 @@ export function questionLine(ctx: Pick<AppContext, 'db'>, user: UserRow) {
     const groups = new Map<string, typeof ready>();
     const served = new Map<string, number>();
     const answerOrder=new Map<string,number>();
-    const answers=new Map((ctx.db.prepare("SELECT decision_id,created_at,max(rowid) AS ordinal FROM bot_decision_events WHERE kind='answered' GROUP BY decision_id").all() as {decision_id:string;created_at:string;ordinal:number}[]).map(a=>[a.decision_id,a]));
+    const answers=new Map((ctx.db.prepare("SELECT decision_id,created_at,max(rowid) AS ordinal FROM bot_decision_events WHERE kind='answered' AND decision_id IN (SELECT value FROM json_each(?)) GROUP BY decision_id").all(JSON.stringify(history.map(d => d.id))) as {decision_id:string;created_at:string;ordinal:number}[]).map(a=>[a.decision_id,a]));
     for (const d of history) {
       const answer=answers.get(d.id);
       const at = Math.max(prefs.get(d.id)?.served_ms ?? 0, answer ? Date.parse(answer.created_at.replace(' ', 'T') + (/Z$|[+-]\d\d:\d\d$/.test(answer.created_at) ? '' : 'Z')) || 0 : 0);

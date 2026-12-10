@@ -87,7 +87,7 @@ it('uses the existing atomic telemetry publication without new timers or per-ope
     expect(write).toHaveBeenCalledTimes(1);expect(rename).toHaveBeenCalledTimes(1);
     const payload=JSON.parse(String(write.mock.calls[0][1]));
     expect(payload.operations).toEqual(metrics.snapshot());
-    expect(Object.keys(payload).sort()).toEqual(['at','delayMs','operations','pid']);
+    expect(Object.keys(payload).sort()).toEqual(['at','delayMs','maxDelayMs','operations','pid']);
     expect(write.mock.calls[0][2]).toEqual({mode:0o600});
     expect(rename.mock.calls[0][1]).toBe('/fixture-only/ops/web-event-loop.json');
   } finally {stop();}

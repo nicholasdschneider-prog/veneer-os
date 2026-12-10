@@ -144,7 +144,7 @@ export class VoiceWorkspace {
     const records = events.flatMap(event => event.type === 'text_final'
       ? [{ source: 'bot chat', role: 'assistant', at: event.at, text: sanitizeMemoryText(event.markdown) }]
       : event.type === 'turn_started' ? [{ source: 'bot chat', role: 'user', at: event.at, text: sanitizeMemoryText(event.text ?? '') }] : []);
-    for (const d of this.bots.list(this.actor).filter(d => d.conversation_id === bot.conversationId)) {
+    for (const d of this.bots.list(this.actor, 'all', bot.conversationId)) {
       records.push({ source: `decision ${d.id}`, role: 'proposal', at: d.updated_at,
         text: sanitizeMemoryText(JSON.stringify(d.proposal)) });
       const thread = this.bots.thread(this.actor, d.id);
@@ -260,7 +260,7 @@ ${body}`;
   decisions() {
     if (!this.botConversationId) return [];
     this.visibleChat(this.botConversationId);
-    return this.bots.list(this.actor).filter(d => d.conversation_id === this.botConversationId)
+    return this.bots.list(this.actor, 'all', this.botConversationId)
       .slice(0, 40).map(d => this.decisionSummary(d));
   }
 
@@ -268,7 +268,7 @@ ${body}`;
     if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid decision cursor.');
     if (!this.botConversationId) return { items: [], total: 0, nextOffset: null };
     this.visibleChat(this.botConversationId);
-    const all = this.bots.list(this.actor).filter(d => d.conversation_id === this.botConversationId);
+    const all = this.bots.list(this.actor, 'all', this.botConversationId);
     return { items: all.slice(offset, offset + 10).map(d => ({
       decisionId: d.id, version: d.version, state: d.state, canAnswer: d.can_answer || (d.can_handle && !d.handler_id),
       question: clip(d.proposal.question, 180), detailRequired: true,
