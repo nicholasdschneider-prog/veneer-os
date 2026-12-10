@@ -97,6 +97,7 @@ import {
 } from '../codex/accounts.js';
 import { grokLogout, installGrok, type GrokInstallResult } from '../grok/deviceAuth.js';
 import { buildClaudeAccountUsage, buildClaudeProvider } from '../usage/contract.js';
+import { emptyRunwayUsage } from '../usage/runway.js';
 import { API_KEY_DEFS, apiKeyStatuses, effectiveApiKey, type ApiKeyId } from '../secrets/apiKeys.js';
 import { generateChatTitle } from '../llm/openrouter.js';
 import { DEFAULT_OPENROUTER_MODEL_IDS } from '../providers/openrouter/models.js';
@@ -2133,12 +2134,13 @@ export function createApiRouter(ctx: AppContext): Router {
         claudeAccounts.length > 0 ? claudeAccounts : undefined,
         limitReset,
       );
-      const [codex, grok, openrouter] = await Promise.all([
+      const [codex, grok, openrouter, runway] = await Promise.all([
         ctx.codexUsage.read(),
         ctx.grokUsage.read(refresh),
         ctx.openRouterUsage.read(refresh),
+        ctx.runwayUsage?.read(refresh) ?? Promise.resolve(emptyRunwayUsage()),
       ]);
-      res.json({ providers: { claude, codex, grok }, openrouter });
+      res.json({ providers: { claude, codex, grok }, openrouter, runway });
     })().catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
   });
 

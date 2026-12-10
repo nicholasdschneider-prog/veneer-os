@@ -52,6 +52,7 @@ import { createGrokConnectManager } from './grok/deviceAuth.js';
 import { createCodexAccountUsage } from './usage/codex.js';
 import { createGrokUsageReader } from './usage/grok.js';
 import { createOpenRouterUsageReader } from './usage/openrouter.js';
+import { createRunwayUsageReader } from './usage/runway.js';
 import { effectiveApiKey } from './secrets/apiKeys.js';
 import type { AppContext } from './context.js';
 import { createLocalAppRunnerClient } from './miniApps/localClient.js';
@@ -182,6 +183,19 @@ const pageExpiry = startPageExpiry(ctx);
 ctx.pageExpiry = pageExpiry;
 ctx.liveVoice = new LiveVoiceService(ctx);
 ctx.remoteMcp = createRemoteMcp(ctx);
+ctx.runwayUsage = createRunwayUsageReader({
+  getConnection: () => {
+    const remote = ctx.remoteMcp;
+    const url = connectorDef('runway')?.remoteMcp?.url;
+    if (!remote || !url) return null;
+    const row = db
+      .prepare("SELECT id FROM user_connectors WHERE connector_slug = 'runway' AND status = 'connected' ORDER BY updated_at DESC, id DESC LIMIT 1")
+      .get() as { id: number } | undefined;
+    if (!row || !remote.signedIn(row.id)) return null;
+    return (body, headers) =>
+      remote.forward(row.id, url, { method: 'POST', headers, body: Buffer.from(JSON.stringify(body)) });
+  },
+});
 
 // Keeps the Files page fresh without polling: when a turn finishes, re-scan that
 // chat's transcript and mirror any new deliverables into the durable registry

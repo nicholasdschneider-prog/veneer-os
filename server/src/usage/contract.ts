@@ -6,6 +6,7 @@
  */
 
 import type { OpenRouterUsage } from './openrouter.js';
+import type { RunwayUsage } from './runway.js';
 import type { ClaudeLimitResetStatus } from './claudeLimitReset.js';
 
 /** One rate-limit window as the UI renders it (a meter + reset time). */
@@ -74,6 +75,7 @@ export type ClaudeAccountUsageBlock = ProviderAccountUsageBlock;
 export interface UsageResponse {
   providers: { claude: ProviderUsage; codex: ProviderUsage; grok: ProviderUsage };
   openrouter: OpenRouterUsage;
+  runway: RunwayUsage;
 }
 
 /**

@@ -3,17 +3,19 @@ import { describe, expect, it } from 'vitest';
 import {
   OpenRouterPanel,
   OpenRouterSpend,
+  RunwayUsageCard,
   UsageAccountCard,
   UsageCardGrid,
   limitResetText,
   oldestCapturedAt,
   orderUsageCards,
   resetSummary,
+  runwayPlanUsedPercent,
   segmentFill,
   switchClaudeAccount,
   windowLabel,
 } from './UsagePage';
-import type { ClaudeAccountUsage, UsageWindow } from '../../lib/api';
+import type { ClaudeAccountUsage, RunwayUsage, UsageWindow } from '../../lib/api';
 import { formatFreshness } from '../../lib/usageFormat';
 
 const disconnectedProvider = {
@@ -718,5 +720,50 @@ describe('Grok usage block', () => {
     );
     expect(html).toContain('No usage data yet.');
     expect(html).not.toContain('first Claude turn');
+  });
+});
+
+describe('RunwayUsageCard', () => {
+  const runway: RunwayUsage = {
+    connected: true,
+    capturedAt: '2026-12-10T21:00:00.000Z',
+    planName: 'Max',
+    credits: { plan: 9305, purchased: 691, total: 9996, unlimited: false },
+    allowance: 10900,
+    error: null,
+  };
+
+  it('shows plan credits left, a used meter, and the purchased/total line', () => {
+    expect(runwayPlanUsedPercent(runway)).toBe(15);
+    const html = renderToStaticMarkup(<RunwayUsageCard usage={runway} />);
+    expect(html).toContain('Runway');
+    expect(html).toContain('Max');
+    expect(html).toContain('9,305 of 10,900 left');
+    expect(html).toContain('+691 purchased · 9,996 total');
+    expect(html).toContain('Plan credits: 15% used');
+  });
+
+  it('says Not connected without a balance', () => {
+    const html = renderToStaticMarkup(
+      <RunwayUsageCard usage={{ ...runway, connected: false, planName: null, credits: null, allowance: null }} />,
+    );
+    expect(html).toContain('Not connected');
+    expect(html).not.toContain('purchased');
+  });
+
+  it('shows the error instead of numbers', () => {
+    const html = renderToStaticMarkup(
+      <RunwayUsageCard usage={{ ...runway, credits: null, error: 'Runway returned 502' }} />,
+    );
+    expect(html).toContain('Runway returned 502');
+    expect(html).not.toContain('Plan credits');
+  });
+
+  it('renders in the grid only when the API sends it', () => {
+    const providers = { claude: disconnectedProvider, codex: disconnectedProvider };
+    expect(renderToStaticMarkup(<UsageCardGrid now={0} providers={providers} />)).not.toContain('Runway');
+    expect(renderToStaticMarkup(<UsageCardGrid now={0} providers={providers} runway={runway} />)).toContain(
+      '9,305 of 10,900 left',
+    );
   });
 });

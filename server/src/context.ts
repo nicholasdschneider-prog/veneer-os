@@ -52,6 +52,8 @@ export interface AppContext {
   grokUsage: GrokUsageReader;
   /** OpenRouter key totals + management analytics, cached for five minutes. */
   openRouterUsage: OpenRouterUsageReader;
+  /** Runway credit balance via the signed-in Runway connector, cached for five minutes. */
+  runwayUsage?: import('./usage/runway.js').RunwayUsageReader;
   /** Local Mini App lifecycle control; app HTTP traffic is proxied separately. */
   appRunner?: LocalAppRunnerClient;
   /** Coordinates active page publishes with the expiry cleanup loop. */

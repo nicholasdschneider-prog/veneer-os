@@ -1705,6 +1705,19 @@ export interface UsageResponse {
     grok?: ProviderUsage;
   };
   openrouter: OpenRouterUsage;
+  /** Optional while the web bundle and API process are on adjacent releases. */
+  runway?: RunwayUsage;
+}
+
+/** Runway credit balance from the signed-in Runway connector. */
+export interface RunwayUsage {
+  connected: boolean;
+  capturedAt: string | null;
+  planName: string | null;
+  credits: { plan: number; purchased: number; total: number; unlimited: boolean } | null;
+  /** Monthly plan credit allowance. */
+  allowance: number | null;
+  error: string | null;
 }
 
 export type PolicyAction = 'allow' | 'approve' | 'deny';

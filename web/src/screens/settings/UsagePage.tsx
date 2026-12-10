@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ChevronDown, Loader2, RefreshCw } from 'lucide-react';
+import { ChevronDown, Film, Loader2, RefreshCw } from 'lucide-react';
 import {
   api,
   type OpenRouterUsage,
@@ -7,6 +7,7 @@ import {
   type ClaudeLimitResetClaim,
   type ClaudeLimitResetStatus,
   type ProviderUsage,
+  type RunwayUsage,
   type UsageResponse,
   type UsageWindow,
 } from '../../lib/api';
@@ -361,6 +362,7 @@ export function UsageCardGrid({
   switching,
   onLimitReset,
   resetting,
+  runway,
 }: {
   providers: UsageResponse['providers'];
   now: number;
@@ -370,6 +372,8 @@ export function UsageCardGrid({
   switching?: string | null;
   onLimitReset?: (accountId: string, name: string) => void;
   resetting?: string | null;
+  /** Runway credit balance; omitted (or not connected and never set up) shows no card. */
+  runway?: RunwayUsage;
 }) {
   // items-start: a card ends after its own content instead of stretching to
   // match the tallest card in its row.
@@ -395,7 +399,91 @@ export function UsageCardGrid({
           />
         );
       })}
+      {runway ? <RunwayUsageCard usage={runway} /> : null}
     </div>
+  );
+}
+
+function formatCredits(value: number): string {
+  return Math.round(value).toLocaleString('en-US');
+}
+
+/** Percent of the monthly plan allowance already spent, or null when unknown. */
+export function runwayPlanUsedPercent(usage: RunwayUsage): number | null {
+  if (!usage.credits || usage.credits.unlimited || !usage.allowance) return null;
+  const used = ((usage.allowance - usage.credits.plan) / usage.allowance) * 100;
+  return Math.max(0, Math.min(100, Math.round(used)));
+}
+
+/** Runway is a credit balance, not a rate window: one plan meter plus the purchased/total line. */
+export function RunwayUsageCard({ usage }: { usage: RunwayUsage }) {
+  const credits = usage.connected && !usage.error ? usage.credits : null;
+  const pct = usage.connected && !usage.error ? runwayPlanUsedPercent(usage) : null;
+  const tone = pct != null ? meterTone(pct) : null;
+  const filled = pct != null ? segmentFill(pct) : 0;
+  return (
+    <Card size="sm">
+      <CardHeader>
+        <CardTitle className="flex min-w-0 items-center gap-2">
+          <Film className="size-4 shrink-0" aria-hidden="true" />
+          <span className="min-w-0 truncate">Runway</span>
+          {usage.connected && usage.planName ? (
+            <span className="shrink-0 rounded-full bg-accent px-2 py-0.5 text-xs font-medium text-brand">
+              {usage.planName}
+            </span>
+          ) : null}
+        </CardTitle>
+        {!usage.connected ? <CardDescription className="text-xs">Not connected</CardDescription> : null}
+      </CardHeader>
+      {usage.connected ? (
+        <CardContent>
+          {usage.error ? (
+            <p className="text-muted-foreground">{usage.error}</p>
+          ) : !credits ? (
+            <p className="text-muted-foreground">No credit data yet.</p>
+          ) : credits.unlimited ? (
+            <p>Unlimited credits</p>
+          ) : (
+            <div className="flex flex-col gap-2">
+              {pct != null && tone ? (
+                <div className="grid grid-cols-[112px_minmax(0,1fr)_auto] items-center gap-2">
+                  <span className="min-w-0 truncate font-medium">Plan credits</span>
+                  <div
+                    role="meter"
+                    aria-label={`Plan credits: ${pct}% used`}
+                    aria-valuenow={pct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    className="flex gap-0.5"
+                  >
+                    {Array.from({ length: SEGMENTS }, (_, i) => (
+                      <span
+                        key={i}
+                        aria-hidden="true"
+                        className={`h-2 flex-1 rounded-[2px] transition-colors ${i < filled ? tone.bar : 'bg-muted'}`}
+                      />
+                    ))}
+                  </div>
+                  <span className={`shrink-0 tabular-nums ${tone.text}`}>{pct}%</span>
+                </div>
+              ) : null}
+              <p className="tabular-nums">
+                {usage.allowance
+                  ? `${formatCredits(credits.plan)} of ${formatCredits(usage.allowance)} left`
+                  : `${formatCredits(credits.plan)} plan credits left`}
+              </p>
+            </div>
+          )}
+        </CardContent>
+      ) : null}
+      {credits && !credits.unlimited ? (
+        <CardFooter className="text-xs text-muted-foreground">
+          <p className="truncate tabular-nums">
+            +{formatCredits(credits.purchased)} purchased · {formatCredits(credits.total)} total
+          </p>
+        </CardFooter>
+      ) : null}
+    </Card>
   );
 }
 
@@ -645,6 +733,7 @@ export function UsagePage({ canManage = false, canUseSpare = false }: { canManag
                 setResetTarget({ accountId, name });
               } : undefined}
               resetting={resetting}
+              runway={usage.runway}
             />
           ) : null}
         </div>
