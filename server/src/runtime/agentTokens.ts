@@ -44,12 +44,24 @@ export interface AgentTokenContext {
   executionConversationId?: string | null;
 }
 
+const SWEEP_MS = 10 * 60_000;
+const lastSweep = new WeakMap<Database.Database, number>();
+/** Expired rows are refused on lookup; deleting them is housekeeping. Doing it on
+ * every bot request took the shared write lock per tool call, so at most once per
+ * ten minutes per connection. */
+export function sweepExpiredAgentTokens(db: Database.Database, now = Date.now()): boolean {
+  if (now - (lastSweep.get(db) ?? -Infinity) < SWEEP_MS) return false;
+  lastSweep.set(db, now);
+  db.prepare('DELETE FROM agent_tokens WHERE expires_at < ?').run(now);
+  return true;
+}
+
 /** Resolve the authenticated user plus the conversation this turn belongs to. */
 export function resolveAgentTokenContext(db: Database.Database, token: string): AgentTokenContext | null {
   const row = db.prepare('SELECT email, expires_at, conversation_id, execution_conversation_id, spare_run_id FROM agent_tokens WHERE token = ?').get(token) as
     | { email: string; expires_at: number; conversation_id: string | null; execution_conversation_id: string | null; spare_run_id:string|null }
     | undefined;
-  db.prepare('DELETE FROM agent_tokens WHERE expires_at < ?').run(Date.now());
+  sweepExpiredAgentTokens(db);
   if (!row || row.expires_at < Date.now()) return null;
   if(row.spare_run_id && (!row.conversation_id || !spareBinding(db,row.spare_run_id,row.conversation_id))) return null;
   return { email: row.email, conversationId: row.conversation_id, ...(row.execution_conversation_id ? { executionConversationId: row.execution_conversation_id } : {}), ...(row.spare_run_id ? {spareRunId:row.spare_run_id} : {}) };

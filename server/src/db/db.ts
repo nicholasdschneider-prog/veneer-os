@@ -11,7 +11,12 @@ const MIGRATIONS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '
 // another service is doing the same thing.
 const WAL_SWITCH_TIMEOUT_MS = 10_000;
 
-export function openDb(dataDir: string, migrationsDir: string = MIGRATIONS_DIR): Database.Database {
+export interface OpenDbOptions {
+  /** SQLite page cache in MiB for this connection (default: SQLite's ~16 MiB). The
+   * web and runner re-read the same hot pages from a multi-GB file all day. */
+  cacheMiB?: number;
+}
+export function openDb(dataDir: string, migrationsDir: string = MIGRATIONS_DIR, options: OpenDbOptions = {}): Database.Database {
   fs.mkdirSync(dataDir, { recursive: true });
   const db = new Database(path.join(dataDir, 'veneer-pro.db'));
   // Before anything else: every service shares this DB, so a writer holding the
@@ -21,6 +26,7 @@ export function openDb(dataDir: string, migrationsDir: string = MIGRATIONS_DIR):
   db.pragma('busy_timeout = 5000');
   enableWal(db);
   db.pragma('foreign_keys = ON');
+  if (options.cacheMiB) db.pragma(`cache_size = ${-Math.round(options.cacheMiB * 1024)}`);
   preferImmediateTransactions(db);
   migrate(db, migrationsDir);
   return db;

@@ -69,7 +69,7 @@ const config = loadConfig();
 // Product-owned skills live in the tagged checkout. Install stable discovery
 // links into both pinned provider profiles before any agent can spawn.
 installPlatformSkills({ sourceDir: config.sourceDir });
-const db = openDb(config.dataDir);
+const db = openDb(config.dataDir, undefined, { cacheMiB: 128 });
 const stopBackgroundCheckpoints = startBackgroundCheckpoints(db);
 // Runner writes tool-result images (adapter/transcript path); web serves them
 // from the same dataDir/media — shared filesystem, no IPC.

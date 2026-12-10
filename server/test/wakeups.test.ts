@@ -1,6 +1,6 @@
 import { saveRoutine, tickRoutines, type Routine } from '../src/botWorkflows/routines.js';
 import { humanDecisionReplyWake } from '../src/bots/delivery.js';
-import { coalescePeriodicChecks, routineReason } from '../src/botWorkflows/periodicChecks.js';
+import { coalescePeriodicChecks, PENDING_CHECKS_SQL, routineReason } from '../src/botWorkflows/periodicChecks.js';
 import type { UserRow } from '../src/db/db.js';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
@@ -272,6 +272,11 @@ describe('conversation wake-up scheduler', () => {
     expect(adapter.runs).toHaveLength(1);
   });
 
+  it('reads pending periodic checks without a per-wakeup lane subquery', () => {
+    // Correlated on each wakeup, this held the shared write lock for seconds per pass.
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${PENDING_CHECKS_SQL}`).all('x', 'x') as { detail: string }[]).map(r => r.detail).join('\n');
+    expect(plan).not.toMatch(/CORRELATED/);
+  });
   it('preserves events, one-shots, edited messages, unrelated messages and uncertain dispatches', () => {
     const r = periodic();
     legacyCheck(r, 'keep', 0);

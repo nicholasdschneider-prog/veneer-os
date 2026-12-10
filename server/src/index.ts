@@ -82,7 +82,7 @@ try {
 }
 const config = loadConfig();
 warnIfDevIdentity(config);
-const db = openDb(config.dataDir);
+const db = openDb(config.dataDir, undefined, { cacheMiB: 256 });
 const stopBackgroundCheckpoints = startBackgroundCheckpoints(db);
 // Tool-result images (screenshots etc.) land here; served at GET /api/media/:id.
 initMediaStore(config.dataDir);
