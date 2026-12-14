@@ -978,7 +978,7 @@ export function AccountsPage({ showNewChatDefaults = true }: { showNewChatDefaul
   );
 }
 
-const ALL_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const ALL_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 
 export function NewChatDefaultsSettings() {
   const [prefs, setPrefs] = useState<ModelPrefs | null>(null);

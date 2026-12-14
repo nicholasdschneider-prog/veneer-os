@@ -273,8 +273,8 @@ export function AgentsPage() {
 
 // Union of every provider's thinking vocabulary; the picker only applies the
 // default where the chosen model supports it (see Chat.tsx). 'ultra' arrived
-// with GPT-5.6 Sol/Terra.
-const ALL_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+// with GPT-5.6 Sol/Terra; 'persistent' with GPT-6.3 Astra.
+const ALL_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
 
 // Thinking vocabulary for an agent's picked provider+model: the model's own
 // reported set when known (per-model since GPT-5.6), else the provider

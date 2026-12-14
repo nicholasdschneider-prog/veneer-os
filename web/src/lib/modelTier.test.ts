@@ -13,6 +13,12 @@ describe('modelTier', () => {
   });
 
   it('ranks Codex, Grok, and OpenRouter models', () => {
+    expect(modelTier('codex', 'gpt-6.3-astra')).toBe(4);
+    expect(modelTier('codex', 'gpt-6.2-sol')).toBe(3);
+    expect(modelTier('codex', 'gpt-6.2-astra')).toBe(3);
+    expect(modelTier('codex', 'gpt-6.1-terra')).toBe(3);
+    expect(modelTier('codex', 'gpt-6-astra')).toBe(3);
+    expect(modelTier('codex', 'gpt-6-luna')).toBe(2);
     expect(modelTier('codex', 'gpt-5.6-sol')).toBe(3);
     expect(modelTier('codex', 'gpt-daybreak-blue-latest')).toBe(3);
     expect(modelTier('codex', 'gpt-5.6-luna')).toBe(2);

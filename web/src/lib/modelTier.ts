@@ -21,6 +21,9 @@ const RULES: Record<Provider, TierRule[]> = {
   codex: [
     { test: /mini|nano/i, tier: 1 },
     { test: /daybreak-blue/i, tier: 3 },
+    { test: /gpt-6\.3-astra/i, tier: 4 },
+    { test: /gpt-6(\.\d+)?-luna/i, tier: 2 },
+    { test: /gpt-6(\.\d+)?-(sol|terra|astra)/i, tier: 3 },
     { test: /gpt-5\.6-(sol|terra)/i, tier: 3 },
     { test: /gpt-5\.6-luna/i, tier: 2 },
     { test: /^gpt-5/i, tier: 2 },

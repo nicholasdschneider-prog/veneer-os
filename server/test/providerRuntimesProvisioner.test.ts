@@ -29,7 +29,7 @@ describe('pinned provider runtime policy', () => {
   it('contains one exact stable version and official source for every provider', () => {
     expect(loadProviderRuntimePolicy()).toEqual({
       claude: { installerUrl: 'https://claude.ai/install.sh', version: '2.1.322' },
-      codex: { package: '@openai/codex', version: '0.162.1' },
+      codex: { package: '@openai/codex', version: '0.177.4' },
       grok: { installerUrl: 'https://x.ai/cli/install.sh', version: '1.0.5' },
     });
   });
@@ -53,7 +53,7 @@ describe('pinned provider runtime policy', () => {
       file: '/usr/bin/npm',
       args: [
         'install', '--global', '--prefix', '/srv/veneer/.local', '--no-audit', '--no-fund',
-        '@openai/codex@0.162.1',
+        '@openai/codex@0.177.4',
       ],
     });
     expect(plan.claude).toEqual({
@@ -112,7 +112,7 @@ describe('provider runtime provisioning and verification', () => {
       }
       if (options?.encoding) {
         if (file.endsWith('/claude')) return '2.1.322 (Claude Code)\n';
-        if (file.endsWith('/codex')) return 'codex-cli 0.162.1\n';
+        if (file.endsWith('/codex')) return 'codex-cli 0.177.4\n';
         if (file.endsWith('/grok')) return 'grok 1.0.5 (build)\n';
       }
       return '';
@@ -122,7 +122,7 @@ describe('provider runtime provisioning and verification', () => {
       serviceHome,
       npmBin: '/usr/bin/npm',
       execFile: execFile as never,
-    })).toEqual({ claude: '2.1.322', codex: '0.162.1', grok: '1.0.5' });
+    })).toEqual({ claude: '2.1.322', codex: '0.177.4', grok: '1.0.5' });
     for (const file of sentinels) expect(fs.readFileSync(file, 'utf8')).toMatch(/^sentinel:/);
     expect(calls.some((call) => call.file === 'bash' && call.args.at(-1) === '1.0.5')).toBe(true);
     expect(fs.realpathSync(path.join(serviceHome, '.local', 'bin', 'grok'))).toContain(
@@ -142,7 +142,7 @@ describe('provider runtime provisioning and verification', () => {
       serviceHome,
       provider: 'codex',
       execFile: mismatch as never,
-    })).toThrow(/expected 0\.162\.1, found 0\.149\.0/i);
+    })).toThrow(/expected 0\.177\.4, found 0\.149\.0/i);
     const failed = vi.fn(() => { throw new Error('spawn failed'); });
     expect(() => verifyProviderRuntimeVersions({
       policy,
