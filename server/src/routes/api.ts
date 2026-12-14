@@ -1,6 +1,7 @@
 import { purchaseTimingSetupRoutes } from '../bots/purchaseTimingRoutes.js';
 import { BUILD_REFUSAL, buildPassNotice, forwardBuildPass, heldBuildPass, isTechnicalConversation, mintBuildPass, requestMayMintBuildPass, requestMayStartBuild } from '../buildQueue/buildApproval.js';
 import { createJamesNotifyRouter } from '../jamesLink/notifyRoutes.js';
+import { createApprovedActionRouter } from '../jamesLink/approvedActionRoutes.js';
 import { currentJamesLink } from '../jamesLink/index.js';
 import { captureHumanMessage } from '../bots/humanMessages.js';
 import { coordinationLane } from '../coordination/store.js';
@@ -951,6 +952,7 @@ export function createApiRouter(ctx: AppContext): Router {
   router.use('/bot-communication', createCommunicationRouter(ctx));
   router.use('/team-rooms', createRoomsRouter(ctx));
   router.use('/james-notify', createJamesNotifyRouter(currentJamesLink));
+  router.use('/approved-actions', createApprovedActionRouter(currentJamesLink));
   router.use('/huddles', createHuddlesRouter(ctx));
 
   router.get('/system/usage', (_req, res) => {

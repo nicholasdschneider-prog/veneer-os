@@ -6,6 +6,7 @@ import { getThread, listThreads, resolveThreadId, threadMessages, setFollowed, S
 import type { JamesLink } from './service.js';
 import { JAMES_API_DOCS } from './docs.js';
 import { idempotency } from './idempotency.js';
+import { APPROVED_ACTION_STATES, ApprovedActionError, approvedActionView } from './approvedActions.js';
 import type { BuildQueueRow } from '../db/db.js';
 import type { MoveBuildActor, MoveBuildResult, MoveBuildTarget } from '../buildQueue/coordinator.js';
 
@@ -61,13 +62,26 @@ const MessagesQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).optional(),
   before: z.string().datetime({ offset: true }).transform((v) => new Date(v).toISOString()).optional(),
 });
-const ReplyBody = z.object({ expected_turn: z.number().int().min(0), text: z.string().trim().min(1).max(20_000) });
+/** Nick's approval James is relaying, named explicitly; without it a quoted approval in the text is detected. */
+const ApprovedActionBody = z.object({
+  approval_quote: z.string().trim().min(3).max(400),
+  action: z.string().trim().min(3).max(2_000).optional(),
+  order_ref: z.string().trim().min(1).max(64).optional(),
+  ticket_ref: z.string().trim().min(1).max(64).optional(),
+}).strict();
+const ReplyBody = z.object({ expected_turn: z.number().int().min(0), text: z.string().trim().min(1).max(20_000), approved_action: ApprovedActionBody.optional() });
+const ApprovedListQuery = z.object({
+  state: z.string().optional(),
+  thread_id: z.string().optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional(),
+});
+const CancelBody = z.object({ reason: z.string().trim().max(500).optional() }).optional();
 const NewThreadBody = z.object({
   project_id: z.string().trim().min(1),
   title: z.string().trim().min(1).max(200),
   text: z.string().trim().min(1).max(20_000),
 });
-const BotMessageBody = z.object({ text: z.string().trim().min(1).max(20_000), expected_turn: z.number().int().min(0).optional() });
+const BotMessageBody = z.object({ text: z.string().trim().min(1).max(20_000), expected_turn: z.number().int().min(0).optional(), approved_action: ApprovedActionBody.optional() });
 const StatusBody = z.object({ expected_turn: z.number().int().min(0).optional() }).optional();
 const FollowBody = z.object({ follow: z.boolean() });
 const ProjectBody = z.object({ project_id: z.string().trim().min(1) });
@@ -118,10 +132,10 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
 
   router.post('/bots/:bot/message', (req, res) => {
     const body = BotMessageBody.safeParse(req.body);
-    if (!body.success) { res.status(400).json({ ok: false, error: 'text is required; expected_turn is optional' }); return; }
+    if (!body.success) { res.status(400).json({ ok: false, error: 'text is required; expected_turn and approved_action {approval_quote, action?, order_ref?, ticket_ref?} are optional' }); return; }
     const id = link.resolveBot(req.params.bot);
     if (!id) { res.status(404).json({ ok: false, error: 'bot_not_found', bots: link.bots().map((b) => b.name) }); return; }
-    void link.postReply(id, body.data.expected_turn, body.data.text, 'james_api_bot').then((result) => {
+    void link.postReply(id, body.data.expected_turn, body.data.text, 'james_api_bot', body.data.approved_action).then((result) => {
       if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
       res.json(result);
     }).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
@@ -166,8 +180,8 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
 
   router.post('/threads/:id/reply', (req, res) => {
     const body = ReplyBody.safeParse(req.body);
-    if (!body.success) { res.status(400).json({ ok: false, error: 'expected_turn (integer) and text are required' }); return; }
-    void link.postReply(req.params.id, body.data.expected_turn, body.data.text).then((result) => {
+    if (!body.success) { res.status(400).json({ ok: false, error: 'expected_turn (integer) and text are required; approved_action {approval_quote, action?, order_ref?, ticket_ref?} is optional' }); return; }
+    void link.postReply(req.params.id, body.data.expected_turn, body.data.text, 'james_api', body.data.approved_action).then((result) => {
       if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
       res.json(result);
     }).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
@@ -263,6 +277,37 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
         queue: result.queue.map((job, index) => buildView(job, index + 1)),
       });
     }).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
+  });
+
+  /** Approved actions James sent with Nick's approval, newest first. */
+  router.get('/approved-actions', (req, res) => {
+    const query = ApprovedListQuery.safeParse(req.query);
+    if (!query.success) { res.status(400).json({ ok: false, error: 'state (comma list), thread_id and limit<=500 are optional' }); return; }
+    const states = query.data.state?.split(',').map((v) => v.trim()).filter(Boolean);
+    if (states?.some((v) => !APPROVED_ACTION_STATES.includes(v as never))) {
+      res.status(400).json({ ok: false, error: `state must be one of ${APPROVED_ACTION_STATES.join(', ')}` });
+      return;
+    }
+    const threadId = query.data.thread_id ? resolveThreadId(db, query.data.thread_id) ?? query.data.thread_id : undefined;
+    const rows = link.approved.list({ conversationId: threadId, states: states as never, limit: query.data.limit });
+    res.json({ ok: true, approved_actions: rows.map(approvedActionView) });
+  });
+
+  router.get('/approved-actions/:id', (req, res) => {
+    const row = link.approved.get(req.params.id);
+    if (!row) { res.status(404).json({ ok: false, error: 'approved_action_not_found' }); return; }
+    res.json({ ok: true, approved_action: approvedActionView(row) });
+  });
+
+  router.post('/approved-actions/:id/cancel', (req, res) => {
+    const body = CancelBody.safeParse(req.body && Object.keys(req.body).length ? req.body : undefined);
+    if (!body.success) { res.status(400).json({ ok: false, error: 'reason must be text up to 500 characters' }); return; }
+    try {
+      res.json({ ok: true, approved_action: approvedActionView(link.approved.cancel(req.params.id, body.data?.reason ?? '')) });
+    } catch (err) {
+      if (err instanceof ApprovedActionError) { res.status(err.status).json({ ok: false, error: err.code, detail: err.message }); return; }
+      throw err;
+    }
   });
 
   /** Push a test update for one thread now, optionally forcing the webhook-failure email path. */

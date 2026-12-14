@@ -370,6 +370,22 @@ const TOOLS: ToolDef[] = [
     },
   },
   {
+    name: 'confirm_approved_action',
+    description:
+      'Report on an approved action Veneer is tracking for this bot: a James message carrying Nick\'s quoted approval ends with "[Approved action <id> — Veneer tracks this …]". The approval is authority to finish the job by any sanctioned path you have; do not ask Nick again. Call status progress with a note as you work (each progress resets the 15-minute clock), done once the action is confirmed (evidence: what proves it, for example the printed label\'s tracking number; ticket_note: the note you logged on the ticket, read back after saving it; a ticket owned inside Veneer must also have that note), or blocked with the concrete reason. No progress within 15 minutes, or a blocker, re-sends the action to you once with the approval quoted; still not done 15 minutes after that, James is told and Veneer stops pushing. Omit id only when this bot has exactly one open approved action. Done is final and repeating it changes nothing.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The approved action id from the [Approved action …] line.' },
+        status: { type: 'string', enum: ['progress', 'done', 'blocked'] },
+        note: { type: 'string', description: 'What you did or, for blocked, the concrete reason. Required for progress and blocked.' },
+        evidence: { type: 'string', description: 'For done: the confirmation, for example tracking number, label id, refund id or sent message id.' },
+        ticket_note: { type: 'string', description: 'For done: the exact ticket note you logged, read back from the ticket.' },
+      },
+      required: ['status'],
+    },
+  },
+  {
     name: 'read_james_notification',
     description: 'Read back a notify_james send from this chat by its idempotency_key: push_id, status (sending, sent, deferred_digest, emailed or failed), attempts, emailed_to and last_error. Never sends.',
     inputSchema: {
@@ -1311,6 +1327,13 @@ async function callTool(
       const result = await callApi('/api/james-notify', {
         method: 'POST',
         body: JSON.stringify({ text: args.text, ...(args.authority_turn === undefined ? {} : { authority_turn: Number(args.authority_turn) }), idempotency_key: args.idempotency_key, ...(args.urgent_for_nick === undefined ? {} : { urgent_for_nick: args.urgent_for_nick }) }),
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    }
+    if (name === 'confirm_approved_action') {
+      const result = await callApi('/api/approved-actions/confirm', {
+        method: 'POST',
+        body: JSON.stringify(Object.fromEntries(['id', 'status', 'note', 'evidence', 'ticket_note'].filter((key) => args[key] !== undefined).map((key) => [key, String(args[key])]))),
       });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }

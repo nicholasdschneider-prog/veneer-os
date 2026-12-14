@@ -5,6 +5,7 @@ import type { Mailer } from './mail.js';
 import { createJamesConversation, UnknownProjectError } from './create.js';
 import { moveConversationToProject } from '../conversations/moveToProject.js';
 import { pruneIdempotency } from './idempotency.js';
+import { ApprovedActions, type ApprovedActionInput } from './approvedActions.js';
 import {
   JAMES_MARKER, ensureThread, excerpt, getState, getThread, iso, isJamesThread, listThreads, resolveThreadId, setState, setStatus,
   stampMessage, StaleTurnError, type ThreadRow,
@@ -98,8 +99,21 @@ export class JamesLink {
   private flushing: Promise<void> | null = null;
   private lastText = new Map<string, { turnId: string; markdown: string }>();
   private ticks = 0;
+  /** Approved-action follow-through: re-send a stalled bot once, then push James once. */
+  readonly approved: ApprovedActions;
 
-  constructor(private readonly deps: JamesLinkDeps) {}
+  constructor(private readonly deps: JamesLinkDeps) {
+    this.approved = new ApprovedActions({
+      db: deps.db,
+      now: () => deps.now(),
+      postToChat: (id, text) => deps.postToChat(id, text),
+      notifyJames: async (id, text, data) => {
+        const result = await this.systemNotice({ conversationId: id, text, kind: 'approved_action_stuck', data });
+        return { push_id: result.push_id, status: result.status };
+      },
+      log: (message) => this.log(message),
+    });
+  }
 
   private get db() { return this.deps.db; }
   private log(message: string) { this.deps.log?.(`[james-link] ${message}`); }
@@ -191,7 +205,7 @@ export class JamesLink {
   }
 
   // ── James's actions ───────────────────────────────────────────────────────
-  async postReply(idOrPrefix: string, expectedTurn: number | undefined, text: string, via = 'james_api') {
+  async postReply(idOrPrefix: string, expectedTurn: number | undefined, text: string, via = 'james_api', approvedAction?: ApprovedActionInput | null) {
     const id = resolveThreadId(this.db, idOrPrefix);
     const thread = id ? getThread(this.db, id) : undefined;
     if (!id || !thread) return { ok: false as const, status: 404, error: 'thread_not_found' };
@@ -210,14 +224,30 @@ export class JamesLink {
       }
       throw err;
     }
-    const body = `${JAMES_MARKER} · thread ${id} · turn ${stamped.turn}]\nFrom James (direct, no Nick relay): ${text}`;
+    // A James message to a registered bot that carries Nick's approval is tracked until done.
+    let tracked: ReturnType<ApprovedActions['intake']> = null;
+    try {
+      tracked = this.approved.intake({ conversationId: id, text, sourceRef: ref, sourceTurn: stamped.turn, explicit: approvedAction ?? null });
+    } catch (err) {
+      this.log(`approved-action intake failed for ${id}: ${(err as Error).message}`);
+    }
+    if (approvedAction && !tracked) {
+      this.db.transaction(() => {
+        this.db.prepare('DELETE FROM james_thread_messages WHERE conversation_id = ? AND source_ref = ?').run(id, ref);
+        this.db.prepare('UPDATE james_threads SET turn = turn - 1 WHERE conversation_id = ? AND turn = ?').run(id, stamped.turn);
+      })();
+      return { ok: false as const, status: 400, error: 'not_a_bot', detail: 'approved_action is tracked only for an active registered bot\'s chat.', current_turn: stamped.turn - 1 };
+    }
+    const body = `${JAMES_MARKER} · thread ${id} · turn ${stamped.turn}]\nFrom James (direct, no Nick relay): ${text}${tracked ? this.approved.footer(tracked.row) : ''}`;
+    const approved = tracked ? { id: tracked.row.id, state: tracked.row.state, created: tracked.created, detected: tracked.row.detected === 1, next_check_at: tracked.row.next_check_at } : null;
     try {
       this.db.prepare('UPDATE james_threads SET james_pending_since = ?, james_answer_turn_id = NULL WHERE conversation_id = ?')
         .run(iso(this.deps.now()), id);
       const posted = await this.deps.postToChat(id, body);
-      return { ok: true as const, thread_id: id, turn: stamped.turn, thread: this.summary(getThread(this.db, id)!), disposition: posted.disposition ?? 'posted' };
+      return { ok: true as const, thread_id: id, turn: stamped.turn, thread: this.summary(getThread(this.db, id)!), disposition: posted.disposition ?? 'posted', ...(approved ? { approved_action: approved } : {}) };
     } catch (err) {
       // Undo the stamp so James can retry at the same turn.
+      if (tracked?.created) this.approved.discard(tracked.row.id);
       this.db.transaction(() => {
         this.db.prepare('DELETE FROM james_thread_messages WHERE conversation_id = ? AND source_ref = ?').run(id, ref);
         this.db.prepare('UPDATE james_threads SET turn = turn - 1 WHERE conversation_id = ? AND turn = ?').run(id, stamped.turn);
@@ -313,6 +343,7 @@ export class JamesLink {
     this.queueQuietThreads(now);
     this.queueHeartbeat(now);
     await this.autoArchive(now);
+    await this.approved.sweep().catch((err: Error) => this.log(`approved-action sweep failed: ${err.message}`));
     if (this.ticks % 60 === 1) pruneIdempotency(this.db, now);
     if (this.ticks % 2 === 1) await this.pollEmailCommands().catch((err: Error) => this.log(`email poll failed: ${err.message}`));
     await this.flush();
