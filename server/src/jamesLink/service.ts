@@ -5,6 +5,7 @@ import type { Mailer } from './mail.js';
 import { createJamesConversation, UnknownProjectError } from './create.js';
 import { moveConversationToProject } from '../conversations/moveToProject.js';
 import { pruneIdempotency } from './idempotency.js';
+import { classifyCheckTurn, openDecisions, threadContext, type CheckInfo, type CheckTurn } from './checks.js';
 import { ApprovedActions, type ApprovedActionInput } from './approvedActions.js';
 import {
   JAMES_MARKER, ensureThread, excerpt, getState, getThread, iso, isJamesThread, listThreads, resolveThreadId, setState, setStatus,
@@ -98,6 +99,8 @@ export function parseEmailCommand(subject: string, text: string): { command: 'CL
 export class JamesLink {
   private flushing: Promise<void> | null = null;
   private lastText = new Map<string, { turnId: string; markdown: string }>();
+  /** What started the turn now running in each chat, so turn_done can tell a scheduled check apart. */
+  private turnMeta = new Map<string, { turnId: string; james: boolean } & CheckTurn>();
   private ticks = 0;
   /** Approved-action follow-through: re-send a stalled bot once, then push James once. */
   readonly approved: ApprovedActions;
@@ -142,12 +145,14 @@ export class JamesLink {
     try {
       if (event.type === 'turn_started') {
         if (event.text.startsWith(JAMES_MARKER)) {
+          this.turnMeta.set(conversationId, { turnId: event.turnId, james: true });
           // Stamped by the API when James posted it; this turn is the answer to him.
           this.db.prepare('UPDATE james_threads SET james_answer_turn_id = ? WHERE conversation_id = ? AND james_pending_since IS NOT NULL')
             .run(event.turnId, conversationId);
           return;
         }
         const origin = event.origin;
+        this.turnMeta.set(conversationId, { turnId: event.turnId, james: false, via: event.via, originKind: origin?.kind ?? null, text: event.text.slice(0, 2000) });
         const author = /^\s*(?:\*\*)?(?:from james\b|james for nick\b)/i.test(event.text)
           ? 'james'
           : origin && origin.kind !== 'result_reply' ? 'bot' : 'human';
@@ -160,6 +165,9 @@ export class JamesLink {
       } else if (event.type === 'turn_done') {
         const last = this.lastText.get(conversationId);
         this.lastText.delete(conversationId);
+        const meta = this.turnMeta.get(conversationId);
+        this.turnMeta.delete(conversationId);
+        const turnMeta = meta?.turnId === event.turnId ? meta : null;
         // The turn answering James in a chat he does not follow (a bot's standing chat) is pushed once.
         const answersJames = this.db.prepare(
           'UPDATE james_threads SET james_pending_since = NULL, james_answer_turn_id = NULL WHERE conversation_id = ? AND james_answer_turn_id = ?',
@@ -169,22 +177,47 @@ export class JamesLink {
           conversationId, direction: 'from_veneer', author: 'veneer', via: 'agent',
           sourceRef: `turn:${event.turnId}`, text: last.markdown,
         }, this.deps.now());
-        if (!stamped?.inserted || !(isJamesThread(stamped.thread) || answersJames)) return;
-        const needsNick = this.newDecisionsNeedingNick(conversationId);
-        const actionable: Actionable | null = stamped.asked || getThread(this.db, conversationId)?.status === 'waiting_on_james' ? 'waiting_on_james'
-          : needsNick.length ? 'needs_nick'
-            : answersJames ? 'answers_james'
-              : stamped.thread.started_by === 'james' ? 'james_thread' : null;
+        if (!stamped?.inserted) return;
+        // A scheduled check (scheduled-task run, bot routine, wake-up) never answers James itself.
+        const check = answersJames || turnMeta?.james ? null : classifyCheckTurn(this.db, conversationId, turnMeta);
+        const forJames = isJamesThread(stamped.thread) || answersJames;
+        const needsNick = forJames ? this.newDecisionsNeedingNick(conversationId) : [];
+        const waitingOnJames = forJames && (stamped.asked || getThread(this.db, conversationId)?.status === 'waiting_on_james');
+        // A check pushes only when it needs action; everything else waits for the 8:30 AM ET digest.
+        const actionable: Actionable | null = !forJames ? null
+          : waitingOnJames ? 'waiting_on_james'
+            : needsNick.length ? 'needs_nick'
+              : check ? null
+                : answersJames ? 'answers_james'
+                  : stamped.thread.started_by === 'james' ? 'james_thread' : null;
+        if (check) this.closeStatusOnlyRun(conversationId, check, !!actionable);
+        if (!forJames) return;
         // Progress and status-only replies in a followed thread are recorded, not POSTed.
         this.enqueue(conversationId, 'reply', stamped.turn, {
           author: 'veneer', asks_question: stamped.asked, excerpt: excerpt(last.markdown), answers_james: answersJames, actionable,
           ...(needsNick.length ? { needs_nick: needsNick } : {}),
+          ...(check ? { check: { kind: check.kind, key: check.key, name: check.name, task_id: check.task_id, run_id: check.run_id } } : {}),
         }, { suppressed: !actionable });
         if (actionable) void this.flush();
       }
     } catch (err) {
       this.log(`event handling failed for ${conversationId}: ${(err as Error).message}`);
     }
+  }
+
+  /**
+   * A scheduled-task run chat whose reply needs nothing is done; it archives
+   * after 7 quiet days like any closed thread. Routines and wake-ups run in
+   * standing chats, which stay as they are.
+   */
+  private closeStatusOnlyRun(conversationId: string, check: CheckInfo, actionable: boolean) {
+    if (actionable || check.kind !== 'scheduled_task') return;
+    const conv = this.db.prepare('SELECT channel FROM conversations WHERE id = ?').get(conversationId) as { channel: string } | undefined;
+    if (conv?.channel !== 'automation') return;
+    const thread = getThread(this.db, conversationId);
+    if (!thread || thread.status === 'done' || thread.status === 'archived' || thread.status === 'waiting_on_james') return;
+    if (openDecisions(this.db, conversationId).length) return;
+    setStatus(this.db, conversationId, 'done', this.deps.now());
   }
 
   /** A suppressed event is recorded for the digest with push_id 0 and is never POSTed. */
@@ -636,6 +669,7 @@ export class JamesLink {
       reasons: [...new Set(events.map((e) => e.reason))],
       thread: this.summary(thread),
       events: events.map((e) => ({ reason: e.reason, turn: e.turn, at: e.created_at, ...JSON.parse(e.detail_json) })),
+      context: threadContext(this.db, id, this.checkOf(id, events)),
       reply_with: {
         method: 'POST',
         url: `${origin}/api/james/threads/${id}/reply`,
@@ -644,6 +678,60 @@ export class JamesLink {
         archive: `${origin}/api/james/threads/${id}/archive`,
       },
     } as Record<string, unknown> & { push_id: number };
+  }
+
+  /** The check behind a batch of events, with its schedule and purpose, or null when none came from a check. */
+  private checkOf(id: string, events: { detail_json: string }[]): CheckInfo | null {
+    const kind = events.map((e) => (JSON.parse(e.detail_json) as { check?: { kind?: string } }).check?.kind).filter(Boolean).at(-1);
+    if (!kind) return null;
+    return classifyCheckTurn(this.db, id, kind === 'scheduled_task' ? null : { originKind: 'wakeup' });
+  }
+
+  /**
+   * Scheduled-check replies since the last digest, grouped by check: how many
+   * ran, how many needed James, the latest result and what is still open.
+   */
+  scheduledChecksSince(since: string) {
+    const rows = this.db.prepare(
+      `SELECT e.conversation_id, e.turn, e.detail_json, e.disposition, e.created_at
+         FROM james_push_events e
+        WHERE e.reason = 'reply' AND e.created_at > ? AND json_extract(e.detail_json, '$.check.key') IS NOT NULL
+        ORDER BY e.id`,
+    ).all(since) as { conversation_id: string; turn: number | null; detail_json: string; disposition: string | null; created_at: string }[];
+    const groups = new Map<string, { name: string; kind: string; runs: number; pushed: number; last: typeof rows[number]; last_actionable: typeof rows[number] | null; threads: Set<string> }>();
+    for (const row of rows) {
+      const detail = JSON.parse(row.detail_json) as { check: { key: string; name: string; kind: string }; actionable?: string | null };
+      const g = groups.get(detail.check.key) ?? { name: detail.check.name, kind: detail.check.kind, runs: 0, pushed: 0, last: row, last_actionable: null, threads: new Set<string>() };
+      g.runs += 1;
+      g.last = row;
+      g.threads.add(row.conversation_id);
+      if (detail.actionable) { g.pushed += 1; g.last_actionable = row; }
+      groups.set(detail.check.key, g);
+    }
+    return [...groups.entries()].sort((a, b) => b[1].runs - a[1].runs).slice(0, MAX_LIST).map(([key, g]) => {
+      const lastDetail = JSON.parse(g.last.detail_json) as { excerpt?: string; actionable?: string | null };
+      const check = classifyCheckTurn(this.db, g.last.conversation_id, g.kind === 'scheduled_task' ? null : { originKind: 'wakeup' });
+      const stillOpen = [...g.threads].flatMap((id) => {
+        const t = getThread(this.db, id);
+        const decisions = openDecisions(this.db, id);
+        if (!t || (t.status !== 'waiting_on_james' && !decisions.length)) return [];
+        return [{ thread_id: id, status: t.status, waiting_on_james_since: t.status === 'waiting_on_james' ? t.question_since : null, decisions_needing_nick: decisions, url: this.threadUrl(id) }];
+      });
+      return {
+        check: key,
+        name: g.name,
+        kind: g.kind,
+        how_we_got_here: { schedule: check?.schedule ?? null, purpose: check?.purpose ?? null },
+        runs: g.runs,
+        pushed: g.pushed,
+        held_for_digest: g.runs - g.pushed,
+        last_run: { thread_id: g.last.conversation_id, at: g.last.created_at, result: excerpt(lastDetail.excerpt ?? '', DIGEST_EXCERPT_MAX), url: this.threadUrl(g.last.conversation_id) },
+        last_actionable: g.last_actionable
+          ? { thread_id: g.last_actionable.conversation_id, at: g.last_actionable.created_at, reason: (JSON.parse(g.last_actionable.detail_json) as { actionable: string }).actionable, url: this.threadUrl(g.last_actionable.conversation_id) }
+          : null,
+        still_open: stillOpen,
+      };
+    });
   }
 
   /** The daily 8:30 AM ET heartbeat, which is also the digest of what was suppressed or undelivered since the last one. */
@@ -672,6 +760,7 @@ export class JamesLink {
       open: open.threads.map((t) => this.summary(t)),
       since,
       suppressed: this.suppressedSince(since),
+      scheduled_checks: this.scheduledChecksSince(since),
       undelivered: this.undeliveredPushes().map((p) => ({
         push_id: p.id, thread_id: p.conversation_id, title: p.title, kind: p.kind, reasons: p.reasons, created_at: p.created_at, status: p.status, last_error: p.last_error,
       })),
@@ -850,6 +939,20 @@ export class JamesLink {
       for (const t of suppressed.threads) lines.push(`  ${t.thread_id} · ${t.events} · ${t.reasons.join(', ')} · ${t.title}`);
       lines.push('');
     }
+    const checks = heartbeat.scheduled_checks as ReturnType<JamesLink['scheduledChecksSince']> | undefined;
+    if (checks?.length) {
+      lines.push(`Scheduled checks (${checks.length}):`);
+      for (const c of checks) {
+        lines.push(`  ${c.name} · ${c.runs} run(s), ${c.pushed} pushed, ${c.held_for_digest} held for this digest`);
+        if (c.how_we_got_here.purpose) lines.push(`    Purpose: ${excerpt(c.how_we_got_here.purpose.replace(/\s+/g, ' '), 300)}`);
+        lines.push(`    Latest (${c.last_run.at}): ${c.last_run.result.replace(/\s+/g, ' ')}`);
+        lines.push(`    Last needing action: ${c.last_actionable ? `${c.last_actionable.at} (${c.last_actionable.reason}) ${c.last_actionable.url ?? c.last_actionable.thread_id}` : 'none'}`);
+        for (const o of c.still_open) {
+          lines.push(`    Still open: ${o.url ?? o.thread_id} · ${o.status}${o.decisions_needing_nick.map((d) => ` · Nick: ${d.question ?? d.decision_id}`).join('')}`);
+        }
+      }
+      lines.push('');
+    }
     lines.push(`Not delivered to the webhook (${held.length}):`, '');
     for (const p of held.slice(0, DIGEST_MAX_PUSHES)) {
       const thread = p.payload.thread as ReturnType<JamesLink['summary']> | undefined;
@@ -857,6 +960,9 @@ export class JamesLink {
       for (const e of (p.payload.events as Array<Record<string, unknown>> | undefined) ?? []) {
         if (typeof e.excerpt === 'string') lines.push(e.excerpt.length > DIGEST_EXCERPT_MAX ? `${e.excerpt.slice(0, DIGEST_EXCERPT_MAX)}…` : e.excerpt);
       }
+      const ctx = p.payload.context as ReturnType<typeof threadContext> | undefined;
+      if (ctx?.how_we_got_here.opener) lines.push(`How we got here: ${excerpt(ctx.how_we_got_here.opener.replace(/\s+/g, ' '), 300)}`);
+      for (const d of ctx?.still_open.decisions_needing_nick ?? []) lines.push(`Still open for Nick: ${d.question ?? d.decision_id} (since ${d.waiting_since})`);
       if (p.last_error) lines.push(`(webhook: ${p.last_error})`);
       lines.push('');
     }

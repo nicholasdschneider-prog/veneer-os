@@ -12,6 +12,7 @@ import { createBuildQueueCoordinator, type BuildQueueCoordinator } from '../src/
 import { EventEmitter } from 'node:events';
 import { JamesLink, parseEmailCommand, PUSH_GAP_MS, quietThresholdMs } from '../src/jamesLink/service.js';
 import type { MailMessage } from '../src/jamesLink/mail.js';
+import { classifyCheckTurn } from '../src/jamesLink/checks.js';
 
 const MIGRATIONS = path.join(path.dirname(fileURLToPath(import.meta.url)), '../src/db/migrations');
 const KEY = 'test-james-key';
@@ -691,5 +692,136 @@ describe('usage reduction: only actionable pushes, one daily digest', () => {
     await link.tick();
     expect(sent).toHaveLength(1);
     expect(posts().filter((p) => p.type === 'veneer.heartbeat')).toHaveLength(beatsBefore);
+  });
+});
+
+describe('scheduled checks push James only when action is needed', () => {
+  const TASK = 'task-vendor-watch';
+  const RUN1 = '55555555-5555-4555-8555-555555555501';
+  const RUN2 = '55555555-5555-4555-8555-555555555502';
+  const RUN3 = '55555555-5555-4555-8555-555555555503';
+  const BOT = '55555555-5555-4555-8555-555555555504';
+  const PROMPT = 'You are the test vendor reply watch (James for Nick, Oct 12): read the fixture inbox and alert on new vendor replies.';
+  const pushesFor = (id: string) => fetchMock.mock.calls.map((c) => JSON.parse(c[1].body)).filter((p) => p.type === 'veneer.thread_update' && p.thread.thread_id === id);
+  const runText = (title: string) => `This is the scheduled run of “${title}”, due Monday, December 14, 2026 at 9:00 AM (America/New_York).\n\n${PROMPT}`;
+  function addRun(id: string, runId: string) {
+    addConversation(id, 'Test vendor reply watch — Dec 14, 2026');
+    db.prepare("UPDATE conversations SET channel = 'automation' WHERE id = ?").run(id);
+    db.prepare(`INSERT INTO scheduled_task_runs (id, scheduled_task_id, conversation_id, scheduled_for, trigger, status, started_at)
+                VALUES (?, ?, ?, ?, 'scheduled', 'running', ?)`).run(runId, TASK, id, new Date(clock).toISOString(), new Date(clock).toISOString());
+    link.onEvent(id, { type: 'turn_started', turnId: `${id}-t1`, role: 'user', text: runText('Test vendor reply watch'), at: new Date(clock).toISOString(), via: 'automation' });
+  }
+  let since: string;
+
+  beforeAll(() => {
+    clock = Date.parse('2026-12-14T14:00:00Z');
+    since = new Date(clock - 1).toISOString();
+    db.prepare(`INSERT INTO scheduled_tasks (id, user_id, assistant_id, name, prompt, schedule_json, timezone, provider)
+                VALUES (?, 1, 1, 'Test vendor reply watch', ?, '{"kind":"interval","minutes":30}', 'America/New_York', 'claude')`).run(TASK, PROMPT);
+  });
+
+  it('classifies a scheduled run, a routine wake-up and an ordinary turn', () => {
+    addRun(RUN1, 'run-1');
+    expect(classifyCheckTurn(db, RUN1, { via: 'automation', originKind: null, text: runText('x') })).toMatchObject({
+      kind: 'scheduled_task', name: 'Test vendor reply watch', task_id: TASK, run_id: 'run-1',
+    });
+    expect(classifyCheckTurn(db, RUN1, null)).toMatchObject({ kind: 'scheduled_task', task_id: TASK });
+    expect(classifyCheckTurn(db, A, { via: 'web', originKind: null, text: 'From James: hi' })).toBeNull();
+  });
+
+  it('records a status-only run for the digest without pushing and closes its chat', async () => {
+    expect(getThread(db, RUN1)!.started_by).toBe('james'); // the prompt mentions James, as live
+    link.onEvent(RUN1, { type: 'text_final', turnId: `${RUN1}-t1`, markdown: 'No new qualifying vendor replies, so no alerts sent.', at: new Date(clock).toISOString() });
+    link.onEvent(RUN1, { type: 'turn_done', turnId: `${RUN1}-t1`, outcome: 'completed' });
+    await settle();
+    expect(pushesFor(RUN1)).toHaveLength(0);
+    const ev = db.prepare("SELECT disposition, detail_json FROM james_push_events WHERE conversation_id = ? AND reason = 'reply'").get(RUN1) as { disposition: string; detail_json: string };
+    expect(ev.disposition).toBe('suppressed');
+    expect(JSON.parse(ev.detail_json)).toMatchObject({ actionable: null, check: { kind: 'scheduled_task', name: 'Test vendor reply watch', task_id: TASK, run_id: 'run-1' } });
+    expect(getThread(db, RUN1)!.status).toBe('done');
+  });
+
+  it('pushes a run that asks James a question, with context, and keeps it open', async () => {
+    clock += 60_000;
+    addRun(RUN2, 'run-2');
+    veneerReply(RUN2, `${RUN2}-t1`, 'Fixture vendor replied with a new price for test SKU TEST-1.\n\nShould I forward it to purchasing?');
+    await settle();
+    const pushes = pushesFor(RUN2);
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0].events[0]).toMatchObject({ actionable: 'waiting_on_james', check: { task_id: TASK } });
+    expect(pushes[0].context.how_we_got_here).toMatchObject({
+      started_by: 'james',
+      check: { kind: 'scheduled_task', name: 'Test vendor reply watch', purpose: PROMPT, schedule: { timezone: 'America/New_York' } },
+    });
+    expect(pushes[0].context.what_was_tried.at(-1)).toMatchObject({ from: 'veneer' });
+    expect(pushes[0].context.what_was_tried.at(-1).text).toContain('TEST-1');
+    expect(pushes[0].context.still_open).toMatchObject({ status: 'waiting_on_james', decisions_needing_nick: [] });
+    expect(getThread(db, RUN2)!.status).toBe('waiting_on_james');
+  });
+
+  it('pushes a run that raised a decision for Nick, carrying the question', async () => {
+    clock += 60_000;
+    addRun(RUN3, 'run-3');
+    db.prepare('INSERT INTO bot_registrations (conversation_id, name, registered_by) VALUES (?, ?, 1)').run(RUN3, 'TestWatch');
+    db.prepare(`INSERT INTO bot_decisions (id, conversation_id, source_key, proposal_key, proposal_json, assignee_id)
+                VALUES ('dec-check-1', ?, 'test-case', 'p-1', ?, 1)`).run(RUN3, JSON.stringify({ question: 'Approve the fixture vendor credit of $0.00 for TEST-1?' }));
+    veneerReply(RUN3, `${RUN3}-t1`, 'Raised a decision for Nick on the fixture vendor credit.');
+    await settle();
+    const pushes = pushesFor(RUN3);
+    expect(pushes).toHaveLength(1);
+    expect(pushes[0].events[0]).toMatchObject({ actionable: 'needs_nick', needs_nick: ['dec-check-1'] });
+    expect(pushes[0].context.still_open.decisions_needing_nick).toEqual([
+      expect.objectContaining({ decision_id: 'dec-check-1', question: 'Approve the fixture vendor credit of $0.00 for TEST-1?' }),
+    ]);
+    expect(getThread(db, RUN3)!.status).toBe('open'); // an open decision keeps the run chat open
+  });
+
+  it('holds a routine wake-up in a followed standing chat for the digest without closing the chat', async () => {
+    clock += 60_000;
+    addConversation(BOT, 'Test standing bot');
+    userTurn(BOT, 'bot-0', 'From James: please follow this chat');
+    veneerReply(BOT, 'bot-0r', 'Following.');
+    fetchMock.mockClear();
+    db.prepare(`INSERT INTO bot_routines (id, conversation_id, created_by, name, instructions, kind, schedule_json, timezone, enabled)
+                VALUES ('routine-1', ?, 1, 'Test inbox sweep', 'Sweep the fixture inbox every 30 minutes.', 'schedule', '{}', 'UTC', 1)`).run(BOT);
+    db.prepare(`INSERT INTO conversation_wakeups (id, conversation_id, wake_key, reason, scheduled_for, status, delivered_at)
+                VALUES ('wake-r1', ?, 'bot-routine:routine-1:occ-1', 'Run your routine "Test inbox sweep".', ?, 'delivered', ?)`)
+      .run(BOT, new Date(clock).toISOString(), new Date(clock).toISOString());
+    link.onEvent(BOT, { type: 'turn_started', turnId: 'bot-w1', role: 'user', text: 'Hey, can you pick this back up for me?', at: new Date(clock).toISOString(), via: 'web', origin: { kind: 'wakeup', from: 'x', to: 'x' } });
+    veneerReply(BOT, 'bot-w1', 'Sweep done; nothing new.');
+    await settle();
+    expect(pushesFor(BOT)).toHaveLength(0);
+    const ev = db.prepare("SELECT detail_json FROM james_push_events WHERE conversation_id = ? AND reason = 'reply' ORDER BY id DESC LIMIT 1").get(BOT) as { detail_json: string };
+    expect(JSON.parse(ev.detail_json).check).toMatchObject({ kind: 'routine', name: 'Test inbox sweep', task_id: 'routine-1' });
+    expect(getThread(db, BOT)!.status).toBe('open');
+  });
+
+  it('still pushes James the answer to his own message in a run chat', async () => {
+    clock += PUSH_GAP_MS + 1;
+    const res = await api(`/api/james/threads/${RUN1}/reply`, { method: 'POST', body: JSON.stringify({ expected_turn: getThread(db, RUN1)!.turn, text: 'Why no alerts?' }) });
+    expect(res.status).toBe(200);
+    userTurn(RUN1, 'run1-james', posted.at(-1)!.text);
+    veneerReply(RUN1, 'run1-james', 'The fixture inbox had no vendor mail since the last run.');
+    await settle();
+    expect(pushesFor(RUN1)).toHaveLength(1);
+    expect(pushesFor(RUN1)[0].events.at(-1)).toMatchObject({ actionable: 'answers_james' });
+    expect(pushesFor(RUN1)[0].events.at(-1).check).toBeUndefined();
+  });
+
+  it('groups check runs in the digest with their context', () => {
+    const beat = link.heartbeatPayload(clock, since);
+    const check = (beat.scheduled_checks as Array<Record<string, any>>).find((c) => c.check === `task:${TASK}`)!;
+    expect(check).toMatchObject({
+      name: 'Test vendor reply watch', kind: 'scheduled_task', runs: 3, pushed: 2, held_for_digest: 1,
+      how_we_got_here: { purpose: PROMPT },
+      last_run: { thread_id: RUN3 },
+      last_actionable: { thread_id: RUN3, reason: 'needs_nick' },
+    });
+    expect(check.still_open.map((o: { thread_id: string }) => o.thread_id).sort()).toEqual([RUN2, RUN3].sort());
+    expect((beat.scheduled_checks as Array<Record<string, any>>).find((c) => c.check === 'routine:routine-1')).toMatchObject({ runs: 1, pushed: 0 });
+    const email = link.digestEmail(beat, []);
+    expect(email.text).toContain('Scheduled checks (2):');
+    expect(email.text).toContain('Test vendor reply watch · 3 run(s), 2 pushed, 1 held for this digest');
+    expect(email.text).toContain('Nick: Approve the fixture vendor credit of $0.00 for TEST-1?');
   });
 });
