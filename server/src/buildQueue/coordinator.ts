@@ -46,6 +46,8 @@ export interface BuildQueueCoordinator {
 }
 
 const ACTIVE = "('queued','running','failed','stopped')";
+/** Backoff for a build event that met a busy database; after the last try the tick/phantom logic takes over. */
+export const EVENT_RETRY_MS = [1000, 3000, 10_000];
 // Queue order within a scope: the running/failed/stopped head first (it blocks
 // the scope whatever its key), then queued jobs by their reorderable sort_key.
 const QUEUE_ORDER = "CASE WHEN status = 'queued' THEN 1 ELSE 0 END, sort_key, id";
@@ -357,7 +359,53 @@ export function createBuildQueueCoordinator({
     if (status === 'idle' || status === 'failed') tick();
   }
 
-  const serializedEvent = (id:string,event:ConversationEvent) => db.transaction(()=>onEvent(id,event)).immediate();
+  // Every bot event passes through here. Only build-relevant ones may take the
+  // write lock: an IMMEDIATE transaction per streamed event starved the web
+  // process's writes, and a busy timeout thrown from this listener crashed the runner.
+  const runningInConversation = db.prepare("SELECT 1 FROM build_queue WHERE conversation_id = ? AND status = 'running' LIMIT 1");
+  const relevant = (id: string, event: ConversationEvent) => {
+    if (event.type === 'turn_started') return !!event.origin?.buildDispatchId;
+    if (event.type === 'turn_done' || (event.type === 'error' && event.turnId)) return !!runningInConversation.get(id);
+    return false;
+  };
+  // A build event that meets a busy database waits and retries; later build events
+  // for the same conversation queue behind it so a turn_done never overtakes its turn_started.
+  const deferred = new Map<string, ConversationEvent[]>();
+  const retryTimers = new Set<NodeJS.Timeout>();
+  let stopped = false;
+  const apply = (id: string, event: ConversationEvent) => db.transaction(() => onEvent(id, event)).immediate();
+  const drain = (id: string, attempt: number): void => {
+    const queue = deferred.get(id);
+    while (queue?.length) {
+      try { apply(id, queue[0]!); queue.shift(); attempt = 0; }
+      catch (err) {
+        const message = (err as Error).message;
+        const delay = EVENT_RETRY_MS[attempt];
+        if (delay === undefined || stopped) {
+          log.error(`[build-queue] event handling failed after retries (${queue[0]!.type} in ${id}): ${message}`);
+          queue.shift(); attempt = 0; continue;
+        }
+        log.warn(`[build-queue] event handling deferred: ${message}`);
+        const retry = setTimeout(() => { retryTimers.delete(retry); drain(id, attempt + 1); }, delay);
+        retry.unref?.();
+        retryTimers.add(retry);
+        return;
+      }
+    }
+    deferred.delete(id);
+  };
+  const handleEvent = (id: string, event: ConversationEvent): void => {
+    try {
+      if (!relevant(id, event)) return;
+    } catch (err) {
+      log.warn(`[build-queue] event handling deferred: ${(err as Error).message}`);
+    }
+    const queue = deferred.get(id);
+    if (queue) { queue.push(event); return; }
+    deferred.set(id, [event]);
+    drain(id, 0);
+  };
+  const serializedEvent = (id: string, event: ConversationEvent) => handleEvent(id, event);
   manager.bus.on('event', serializedEvent);
   manager.bus.on('status', onStatus);
 
@@ -388,6 +436,9 @@ export function createBuildQueueCoordinator({
     stop() {
       if (timer) clearInterval(timer);
       timer = null;
+      stopped = true;
+      for (const retry of retryTimers) clearTimeout(retry);
+      retryTimers.clear();
       manager.bus.off('event', serializedEvent);
       manager.bus.off('status', onStatus);
     },

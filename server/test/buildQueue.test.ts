@@ -242,6 +242,41 @@ describe('Platform Dev build queue', () => {
     expect(db.prepare("SELECT status FROM build_queue WHERE title = 'First feature'").get()).toMatchObject({ status: 'done' });
   });
 
+  it('never takes the write lock for ordinary bot events and survives a busy database', () => {
+    vi.useFakeTimers();
+    try {
+      const manager = fakeManager(db);
+      const log = { warn: vi.fn(), error: vi.fn() };
+      coordinator = createBuildQueueCoordinator({ db, manager, tickMs: 60_000, log });
+      expect(coordinator.enqueue('build-1', 'First feature', 'Implement it.')).toMatchObject({ ok: true });
+      manager.status('build-1', 'idle');
+      expect(db.prepare("SELECT status FROM build_queue WHERE title='First feature'").get()).toEqual({ status: 'running' });
+
+      const transaction = vi.spyOn(db, 'transaction');
+      // Streamed text, tool steps and a turn_done in a conversation with no running build stay lock-free.
+      manager.bus.emit('event', 'build-1', { type: 'text_delta', turnId: 't', text: 'hi' } as never);
+      manager.bus.emit('event', 'build-2', { type: 'turn_done', turnId: 'other', outcome: 'completed' } as ConversationEvent);
+      manager.bus.emit('event', 'build-2', { type: 'turn_started', turnId: 'other', role: 'user', text: 'x', at: new Date().toISOString() } as ConversationEvent);
+      expect(transaction).not.toHaveBeenCalled();
+
+      // The build's turn_done meets a busy database: it must not throw out of the listener, and it is retried.
+      let busy = true;
+      transaction.mockImplementation(((fn: () => unknown) => {
+        if (busy) { busy = false; return Object.assign(() => { throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' }); }, { immediate: () => { throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' }); } }); }
+        transaction.mockRestore();
+        return db.transaction(fn as never);
+      }) as never);
+      expect(() => manager.event('build-1', { type: 'turn_done', turnId: 'turn-1' })).not.toThrow();
+      expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('event handling deferred: database is locked'));
+      expect(db.prepare("SELECT status FROM build_queue WHERE title='First feature'").get()).toEqual({ status: 'running' });
+      vi.advanceTimersByTime(1000);
+      expect(db.prepare("SELECT status FROM build_queue WHERE title='First feature'").get()).toEqual({ status: 'done' });
+      expect(log.error).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('records a plain user Stop as stopped instead of Blocked and keeps later work paused', () => {
     const manager = fakeManager(db);
     coordinator = createBuildQueueCoordinator({ db, manager, tickMs: 60_000 });
