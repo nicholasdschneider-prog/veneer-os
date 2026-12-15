@@ -21,6 +21,7 @@ import { createUsageStore } from '../usage/store.js';
 import { createClaudeProbe } from '../usage/claudeProbe.js';
 import { createClaudeLimitResetManager } from '../usage/claudeLimitReset.js';
 import { createIpcServer } from './ipcServer.js';
+import { enableMcpRelay } from '../mcp/mcpRelay.js';
 import { createScheduledTaskScheduler } from '../scheduled/scheduler.js';
 import { createConversationWakeupScheduler } from '../scheduled/wakeups.js';
 import { createHuddleReconciler, createHuddleService } from '../huddles/service.js';
@@ -231,6 +232,8 @@ const clearPidFile = writePidFile(config.dataDir, 'veneer-pro-runner');
 // Same idle-close race as the web listener, for the web service's pooled RPC sockets.
 server.keepAliveTimeout = 95_000;
 server.headersTimeout = 100_000;
+// Before listen: Codex threads configured from here on reach headered connectors through it.
+enableMcpRelay(config.runnerPort);
 server.listen(config.runnerPort, '127.0.0.1', () => {
   console.log(`[veneer-pro-runner] IPC listening on http://127.0.0.1:${config.runnerPort} (data: ${config.dataDir})`);
   // Now that the IPC server is up (a resumed agent may need it), re-run any

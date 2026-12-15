@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mcpRelayUrl } from '../mcp/mcpRelay.js';
 
 /**
  * MCP servers lifted out of a materialized Claude-format mcp-config.json so
@@ -146,6 +147,9 @@ export function codexMcpServers(mcpConfigPath: string | null | undefined): Recor
         },
         tool_timeout_sec: 960,
       };
+    } else if (mcpRelayUrl(s.url, s.headers)) {
+      // One shared relay in the runner instead of a bridge process per thread.
+      out[s.name] = { url: mcpRelayUrl(s.url, s.headers)!, startup_timeout_sec: MCP_REMOTE_STARTUP_TIMEOUT_SEC };
     } else {
       const env: Record<string, string> = {};
       const args = [MCP_REMOTE_BRIDGE_PATH, s.url];
@@ -173,7 +177,7 @@ export function codexThreadConfig(mcpConfigPath: string | null | undefined): Rec
   const mcpServers = codexMcpServers(mcpConfigPath);
   if (!Object.keys(mcpServers).length) return undefined;
   const bridged = Object.values(mcpServers).some(
-    (s) => Array.isArray(s.args) && s.args[0] === MCP_REMOTE_BRIDGE_PATH,
+    (s) => (Array.isArray(s.args) && s.args[0] === MCP_REMOTE_BRIDGE_PATH) || (typeof s.url === 'string' && s.url.includes('/mcp-relay/')),
   );
   return { mcp_servers: mcpServers, ...(bridged ? { mcp_optional_startup_grace_ms: 0 } : {}) };
 }

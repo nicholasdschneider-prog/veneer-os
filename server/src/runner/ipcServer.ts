@@ -31,6 +31,7 @@ function parseMoveTarget(raw: unknown): MoveBuildTarget | null {
   return null;
 }
 import { ensureIpcSecret, IPC_SECRET_HEADER, ipcSecretMatches } from './ipcSecret.js';
+import { handleMcpRelay, isMcpRelayPath } from '../mcp/mcpRelay.js';
 import { handleVeneerBrowserMcp } from '../veneerBrowser/mcp.js';
 import type { VeneerBrowserManager } from '../veneerBrowser/manager.js';
 import type { SecretAccessDeps } from '../secrets/readSecret.js';
@@ -149,6 +150,13 @@ export function createIpcServer({
     // A browser cannot suppress it, so its presence is proof of a page.
     if (hasOrigin(req)) {
       sendJson(res, 403, { error: 'forbidden' });
+      return;
+    }
+    if (isMcpRelayPath(path ?? '')) {
+      void handleMcpRelay(req, res).catch(() => {
+        if (!res.headersSent) sendJson(res, 502, { error: 'MCP relay failed' });
+        else res.destroy();
+      });
       return;
     }
     if (path === '/mcp/veneer-browser') {
