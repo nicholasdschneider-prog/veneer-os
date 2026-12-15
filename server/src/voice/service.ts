@@ -7,7 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
 import type { AppContext } from '../context.js';
-import { VoiceWorkspace } from './workspace.js';
+import { VoiceWorkspace, RECENT_HISTORY_MS } from './workspace.js';
+import type { ConversationEvent } from '../runtime/events.js';
 import { botCalls } from '../bots/botCalls.js';
 import type { UserRow } from '../db/db.js';
 
@@ -33,6 +34,8 @@ interface Call {
   incoming: boolean; closeReason: string | null; callerWords: string[];
   /** Model provider and how long each spoken answer took to start, for comparing providers. */
   provider: VoiceProvider; firstAudioMs: number[];
+  /** Fixed start of the recent history this call reads, so the reply count only grows. */
+  historySinceMs: number;
   /** Set when the person is on their phone instead of in the browser. */
   phone: { logId: string; sid: string | null; polling: boolean; lastPoll: number } | null;
 }
@@ -183,8 +186,8 @@ export class LiveVoiceService {
       const decisions = call.bot ? workspace.decisions() : [];
       const keys = [...blockers.map(q => `q:${q.requestId}`),
         ...decisions.filter(d => d.state === 'needs_input').map(d => `d:${d.decisionId}:${d.version}`)];
-      // One snapshot per tick: the count, the new-reply delta and the conversation page all come from it.
-      const events = call.bot ? await this.ctx.manager.snapshot(call.bot.conversationId) : [];
+      // One recent-history read per tick: the count, the new-reply delta and the conversation page all come from it.
+      const events = call.bot ? await workspace.recentEvents(call.bot.conversationId, call.historySinceMs) : [];
       const delta = call.bot ? await workspace.replyDelta(call.replies, events) : { count: 0, replies: [] };
       const replies = delta.count;
       const status = call.bot ? await this.ctx.manager.statusOf(call.bot.conversationId) : null;
@@ -281,8 +284,10 @@ export class LiveVoiceService {
       }
       let context: Awaited<ReturnType<VoiceWorkspace['readChat']>> | null = null;
       const contextId = bot?.conversationId ?? options.contextConversationId;
+      const historySinceMs = Date.now() - RECENT_HISTORY_MS;
+      let recent: ConversationEvent[] = [];
       if (contextId) {
-        try { context = await workspace.readChat(contextId); }
+        try { recent = await workspace.recentEvents(contextId, historySinceMs); context = await workspace.readChat(contextId, undefined, recent); }
         catch { setupError = 'Could not load the conversation context. Reopen the chat and try again.'; throw new Error(setupError); }
       }
       const participantIdentity = `user-${userId}`;
@@ -304,13 +309,13 @@ export class LiveVoiceService {
         lastSeen: Date.now(), expiresAt: Date.now() + 55 * 60_000, createdAt: Date.now(), ready: false,
         seenKeys: new Set(workspace.blockers().map(q => `q:${q.requestId}`)), replies: 0, workStatus: null, replyNotice: null, checking: false, faults: 0,
         bot: bot ? { conversationId: bot.conversationId, name: bot.name } : null, decisionId: options.decisionId ?? null,
-        incoming: incoming && !!bot, closeReason: null, callerWords: [], provider, firstAudioMs: [],
+        incoming: incoming && !!bot, closeReason: null, callerWords: [], provider, firstAudioMs: [], historySinceMs,
         phone: options.phone ? { logId: options.phone.logId, sid: null, polling: false, lastPoll: 0 } : null };
       // A phone call is capped well below the browser limit.
       if (call.phone) call.expiresAt = Date.now() + (PHONE_MAX_SECONDS + 60) * 1000;
       if (bot) {
         workspace.decisions().filter(d => d.state === 'needs_input').forEach(d => call.seenKeys.add(`d:${d.decisionId}:${d.version}`));
-        call.replies = await workspace.replyDelta(0).then(d => d.count).catch(() => 0);
+        call.replies = await workspace.replyDelta(0, recent).then(d => d.count).catch(() => 0);
       }
       this.ctx.db.prepare('INSERT INTO voice_sessions(id,user_id,conversation_id,started_ms,last_seen_ms) VALUES(?,?,?,?,?)')
         .run(call.id, userId, bot?.conversationId ?? options.contextConversationId ?? null, call.createdAt, call.createdAt);

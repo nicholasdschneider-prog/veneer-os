@@ -23,6 +23,9 @@ const ReplyEditSchema = z.object({
   requestId: z.string().regex(/^[a-zA-Z0-9_-]{1,160}$/),
   body: z.string().min(1).max(12000),
 }).strict();
+/** Live calls read this much recent conversation instead of the full history. */
+export const RECENT_HISTORY_MS = 3 * 24 * 60 * 60_000;
+const PAGE_MESSAGES = 24;
 const clip = (value: string, max: number) => sanitizeMemoryText(value ?? '').slice(0, max);
 
 /** Coordinator context is owned chats; pinned calls use the normal conversation access policy.
@@ -108,21 +111,39 @@ export class VoiceWorkspace {
     return row;
   }
 
-  async readChat(conversationId: string, beforeMessage?: number, prefetched?: ConversationEvent[]) {
+  /** Only the recent conversation: a long-lived bot's full history can be tens of MB and take
+   * seconds for the runner to read, which stalled live calls before they could connect. */
+  async recentEvents(conversationId: string, sinceMs = Date.now() - RECENT_HISTORY_MS): Promise<ConversationEvent[]> {
     const row = this.visibleChat(conversationId);
-    if (beforeMessage !== undefined && (!Number.isSafeInteger(beforeMessage) || beforeMessage < 0)) throw new Error('Invalid history cursor.');
-    const events = prefetched ?? await this.ctx.manager.snapshot(row.id);
+    const events = await this.ctx.manager.searchableEvents(row.id, new Date(sinceMs).toISOString());
     // Recheck after the runner read in case access changed while it was pending.
     this.visibleChat(conversationId);
-    const all = events.flatMap(event => {
+    return events;
+  }
+
+  /** olderThan counts the newest messages already read (coverage.olderBefore of the previous page).
+   * Without it the current page comes from recent history; an older page the recent window cannot
+   * fill is read from the full history. */
+  async readChat(conversationId: string, olderThan?: number, prefetched?: ConversationEvent[]) {
+    const row = this.visibleChat(conversationId);
+    if (olderThan !== undefined && (!Number.isSafeInteger(olderThan) || olderThan < 0)) throw new Error('Invalid history cursor.');
+    const messagesOf = (events: ConversationEvent[]) => events.flatMap(event => {
       if (event.type === 'turn_started') return [{ role: 'user', text: sanitizeMemoryText(event.text ?? '') }];
       if (event.type === 'text_final') return [{ role: 'assistant', text: sanitizeMemoryText(event.markdown) }];
       return [];
     }).filter(m => m.text);
-    const end = Math.min(beforeMessage ?? all.length, all.length);
+    const skip = olderThan ?? 0;
+    let full = false;
+    let all = messagesOf(prefetched ?? await this.recentEvents(row.id));
+    if (olderThan !== undefined && all.length < skip + PAGE_MESSAGES) {
+      all = messagesOf(await this.ctx.manager.snapshot(row.id));
+      this.visibleChat(conversationId);
+      full = true;
+    }
+    const end = Math.max(0, all.length - skip);
     let start = end;
     let chars = 0;
-    while (start > 0 && end - start < 24) {
+    while (start > 0 && end - start < PAGE_MESSAGES) {
       const size = Math.min(all[start - 1]!.text.length, 4000);
       if (chars + size > 36000) break;
       chars += size; start--;
@@ -130,9 +151,12 @@ export class VoiceWorkspace {
     const page = all.slice(start, end);
     const messages = page.map(m => ({ ...m, text: m.text.length <= 4000 ? m.text :
       m.text.slice(0, 3100) + '\n[Middle of message omitted]\n' + m.text.slice(-800) }));
+    // Recent history cannot tell whether older messages exist, so it always offers the next page.
+    const covered = skip + page.length;
     return { conversationId, title: row.title, status: await this.ctx.manager.statusOf(row.id), messages,
       coverage: { totalMessages: all.length, returnedMessages: messages.length,
-        olderBefore: start > 0 ? start : null, clippedMessages: page.filter(m => m.text.length > 4000).length } };
+        olderBefore: start > 0 || !full ? covered : null, clippedMessages: page.filter(m => m.text.length > 4000).length,
+        history: full ? 'full' as const : 'recent' as const } };
   }
 
   /** Direct read-only lookup: no message dispatch or wait for the bot's next turn. */
@@ -174,9 +198,7 @@ export class VoiceWorkspace {
   async replyDelta(since: number, events?: ConversationEvent[]): Promise<{ count: number; replies: { index: number; text: string }[] }> {
     if (!this.botConversationId) return { count: 0, replies: [] };
     this.visibleChat(this.botConversationId);
-    const all = events ?? await this.ctx.manager.snapshot(this.botConversationId);
-    // Recheck after the runner read in case access changed while it was pending.
-    this.visibleChat(this.botConversationId);
+    const all = events ?? await this.recentEvents(this.botConversationId);
     const replies = all.flatMap(event => event.type === 'text_final' ? [sanitizeMemoryText(event.markdown)] : []).filter(Boolean);
     const from = Math.max(0, Math.min(since, replies.length));
     return { count: replies.length, replies: replies.slice(from).map((text, i) => ({ index: from + i, text })).slice(-5)

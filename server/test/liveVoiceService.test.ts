@@ -18,7 +18,7 @@ import { callVoiceSchema } from '../src/voice/voices.js';
 let db: Database.Database;
 let service: LiveVoiceService;
 let secrets: Record<string,string>;
-let manager: { snapshot: ReturnType<typeof vi.fn>; statusOf: ReturnType<typeof vi.fn>; steerMessage: ReturnType<typeof vi.fn> };
+let manager: { snapshot: ReturnType<typeof vi.fn>; searchableEvents: ReturnType<typeof vi.fn>; statusOf: ReturnType<typeof vi.fn>; steerMessage: ReturnType<typeof vi.fn> };
 let child: EventEmitter & { send: ReturnType<typeof vi.fn>; kill: ReturnType<typeof vi.fn>; connected: boolean; exitCode: number | null };
 beforeEach(() => {
   vi.useFakeTimers(); vi.clearAllMocks();
@@ -27,7 +27,8 @@ beforeEach(() => {
   secrets = { LIVEKIT_URL:'wss://voice-test.livekit.cloud', LIVEKIT_API_KEY:'test-key', LIVEKIT_API_SECRET:'test-secret', OPENAI_API_KEY:'test-openai' };
   child = Object.assign(new EventEmitter(), { send:vi.fn(),kill:vi.fn(),connected:true,exitCode:null });
   fakes.fork.mockReturnValue(child); fakes.createRoom.mockResolvedValue({}); fakes.deleteRoom.mockResolvedValue({});
-  manager = {snapshot:vi.fn().mockResolvedValue([]),statusOf:vi.fn().mockResolvedValue('idle'),steerMessage:vi.fn().mockResolvedValue({ok:true,messageId:1,disposition:'running'})};
+  // Calls read recent history; the fixtures stub that read through snapshot so they stay one source.
+  manager = {snapshot:vi.fn().mockResolvedValue([]),searchableEvents:vi.fn((id:string)=>manager.snapshot(id)),statusOf:vi.fn().mockResolvedValue('idle'),steerMessage:vi.fn().mockResolvedValue({ok:true,messageId:1,disposition:'running'})};
   service = new LiveVoiceService({db,manager,doppler:{get:(name:string)=>secrets[name]??null,refresh:async()=>({})}} as unknown as AppContext);
 });
 afterEach(() => { service.close(); db.close(); vi.useRealTimers(); });
@@ -546,6 +547,13 @@ describe('live voice lifecycle', () => {
     manager.snapshot.mockClear();
     await vi.advanceTimersByTimeAsync(1000);
     expect(manager.snapshot).toHaveBeenCalledTimes(1); // changed tick: count, delta and page from the same read
+    // Every read is the call's recent window, fixed at start, never the full history.
+    const windows = new Set(manager.searchableEvents.mock.calls.map(c=>c[1]));
+    expect(windows.size).toBe(1);
+    expect(manager.searchableEvents).toHaveBeenCalledWith('thread', expect.any(String));
+    const since = Date.parse([...windows][0] as string);
+    expect(Date.now() - since).toBeGreaterThanOrEqual(3 * 24 * 3600_000);
+    expect(Date.now() - since).toBeLessThan(3 * 24 * 3600_000 + 60_000);
     const notice = child.send.mock.calls.map(a=>a[0]).find(m=>m.type==='notice');
     expect(notice.context.newReplies).toEqual([{index:0,text:'Found it: SKU 2021124055'}]);
     expect(notice.context.currentConversation.messages).toEqual([{role:'assistant',text:'Found it: SKU 2021124055'}]);

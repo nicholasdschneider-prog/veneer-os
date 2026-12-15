@@ -44,6 +44,8 @@ beforeEach(() => {
     getQuestion: async (id: string) => runtime.getQuestion(id),
     resolveQuestion: async (id: string, answers: Record<string,string[]>) => runtime.resolveQuestion(id, answers),
     snapshot: async (id: string) => runtime.snapshot(db.prepare('SELECT * FROM conversations WHERE id=?').get(id) as ConversationRow),
+    // Recent reads come from the same fixture; the window itself is the runner's job.
+    searchableEvents: async (id: string) => ctx.manager.snapshot(id),
     statusOf: async (id: string) => runtime.statusOf(id),
     steerMessage: async (id: string, text: string, actorUserId?: number) => { posted.push({ id, text, actorUserId }); return { ok: true, queued: true }; },
   } } as unknown as AppContext;
@@ -66,14 +68,32 @@ describe('Henry voice workspace', () => {
       {type:'text_final' as const,turnId:'long',markdown:'a'.repeat(4500)+'FINAL RECEIPT',at:new Date().toISOString()},
     ];
     const latest = await workspace.readChat('own');
-    expect(latest.coverage).toEqual({totalMessages:31,returnedMessages:24,olderBefore:7,clippedMessages:1});
+    expect(latest.coverage).toEqual({totalMessages:31,returnedMessages:24,olderBefore:24,clippedMessages:1,history:'recent'});
     expect(latest.messages.at(-1)?.text).toContain('FINAL RECEIPT');
     expect(latest.messages.at(-1)?.text).toContain('omitted');
     const older = await workspace.readChat('own',latest.coverage.olderBefore!);
-    expect(older.coverage.olderBefore).toBeNull();
+    expect(older.coverage).toMatchObject({olderBefore:null,history:'full'});
     expect(older.messages.map(m=>m.text)).toEqual(Array.from({length:7},(_,i)=>`Result ${i}`));
     await expect(workspace.readChat('own',-1)).rejects.toThrow('cursor');
     await expect(new VoiceWorkspace(ctx,2).readChat('own',7)).rejects.toThrow();
+  });
+  it('reads recent history for the current page and the full history only for an older page it cannot fill', async () => {
+    const msg = (i: number) => ({type:'text_final' as const,turnId:`t${i}`,markdown:`Result ${i}`,at:new Date().toISOString()});
+    let fullReads = 0; const windows: (string|null)[] = [];
+    ctx.manager.snapshot = async () => { fullReads++; return Array.from({length:40},(_,i)=>msg(i)); };
+    (ctx.manager as unknown as {searchableEvents:unknown}).searchableEvents = async (_id: string, since: string|null) => { windows.push(since); return Array.from({length:5},(_,i)=>msg(35+i)); };
+    const latest = await workspace.readChat('own');
+    expect(fullReads).toBe(0);
+    expect(Date.now() - Date.parse(windows[0]!)).toBeGreaterThan(2.9 * 24 * 3600_000);
+    expect(latest.messages.map(m=>m.text)).toEqual(['Result 35','Result 36','Result 37','Result 38','Result 39']);
+    expect(latest.coverage).toMatchObject({olderBefore:5,history:'recent'});
+    const older = await workspace.readChat('own', latest.coverage.olderBefore!);
+    expect(fullReads).toBe(1);
+    expect(older.messages.map(m=>m.text)).toEqual(Array.from({length:24},(_,i)=>`Result ${11+i}`));
+    expect(older.coverage).toMatchObject({olderBefore:29,history:'full'});
+    const oldest = await workspace.readChat('own', older.coverage.olderBefore!);
+    expect(oldest.messages.map(m=>m.text)).toEqual(Array.from({length:11},(_,i)=>`Result ${i}`));
+    expect(oldest.coverage.olderBefore).toBeNull();
   });
   it('derives reply count and the delta since a cursor from one filtered snapshot, clipped', async () => {
     const long = 'x'.repeat(5000);
