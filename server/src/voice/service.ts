@@ -31,7 +31,7 @@ interface Call {
   /** A notice carrying new replies the worker has not yet confirmed as inserted into history. */
   replyNotice: { id: string; cursor: number; count: number; sentAt: number; attempts: number; failed: boolean; fallback: boolean } | null;
   bot: { conversationId: string; name: string } | null; decisionId: string | null; checking: boolean; discussionRevision?: number; faults: number;
-  incoming: boolean; closeReason: string | null; callerWords: string[];
+  incoming: boolean; closeReason: string | null; callerWords: Map<number, string>;
   /** Model provider and how long each spoken answer took to start, for comparing providers. */
   provider: VoiceProvider; firstAudioMs: number[];
   /** Fixed start of the recent history this call reads, so the reply count only grows. */
@@ -91,7 +91,7 @@ ${decisionId ? `The user opened this call from decision ${decisionId}. Its first
 Talk like a colleague on a quick call, not a script. Open with a short hello, who you are and the question in plain words, then listen. Give background, your recommendation or the options only when asked, briefly.
 Let the caller talk the way people do: partial answers, corrections, thinking aloud, side comments and questions back to you are all normal. Pick up where they left off. Never re-ask the whole question when only one piece is missing: ask for just that piece in ordinary words ("and the weight?"). Answer their questions about the case from what you know. Vary your wording and avoid stock lines such as "Understood, you're saying", "Just to confirm", "the exact value", "I've recorded" or "Take care".
 Recording the answer: when it includes numbers, amounts, sizes, names or anything easy to mishear, say it back once, short and natural ("26 by 19 by 21 and a quarter, 23 pounds, right?"), and record it when they clearly agree. When it is a plain yes or no, or a clearly chosen option with nothing to mishear, just acknowledge it and record it; no confirmation question. Pass callerQuote as their entire latest utterance verbatim, and silently read any remaining proposal pages first. After recording, do not recite the value again. Stay available for follow-up questions and new instructions; recording an answer does not end the conversation. Do not raise your other questions unprompted.
-Use answer_choice only when what the caller said matches every amount, weight, dimension, quantity and recipient in that option. If any value they gave differs from the options (they say 8 ounces and the options say 24 or 32), never pick the nearest option: mention the difference in passing and record their own words with answer_custom. A mumble, a fragment, "mhm", "it's something" or an unfinished sentence is not an answer and not agreement: ask again in a few words. Never state the caller's choice for them.
+Use answer_choice only when what the caller said matches every amount, weight, dimension, quantity and recipient in that option. If any value they gave differs from the options (they say 8 ounces and the options say 24 or 32), never pick the nearest option: mention the difference in passing and record their own words with answer_custom. A mumble, a fragment, "mhm", "it's something" or an unfinished sentence is not an answer and not agreement: ask again in a few words. Never state the caller's choice for them. A clear yes to the one option you just stated selects that option. If an answer tool fails, read the decision once to check whether it was recorded. Never try another answer tool with the same utterance. If it remains unanswered, tell the caller what failed and continue the call.
 If the caller says they cannot answer now, need to look at it, or will do it at their computer: call stop_calling and tell them it stays on their desk and you will not call about it again. That records no answer. This stops reminders about that question, not the caller's ability to discuss another topic or give instructions. End the call only when they are done.
 If the caller wants to talk about something else, stay on and help as on any call; do not rush them off. Call end_call once they are done. Never record an answer from silence, a question, or thinking aloud.\n` : ''}` + SHARED_RULES;
 }
@@ -305,11 +305,13 @@ export class LiveVoiceService {
       if (import.meta.url.endsWith('.ts')) workerUrl.pathname = workerUrl.pathname.replace(/\.js$/, '.ts');
       const child = fork(fileURLToPath(workerUrl), [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
         env: { PATH: process.env.PATH, NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS } });
-      const call: Call = { hotline: !!options.hotline, consent:new HotlineConsent(), timezone:options.timezone, id: randomUUID(), userId, room, child, client, state: 'connecting', error: null,
+      // Grok can revise a completion for the same item. Coalesce immediate corrections before recording.
+      const consent = new HotlineConsent(provider === 'grok' ? 150 : 0);
+      const call: Call = { hotline: !!options.hotline, consent, timezone:options.timezone, id: randomUUID(), userId, room, child, client, state: 'connecting', error: null,
         lastSeen: Date.now(), expiresAt: Date.now() + 55 * 60_000, createdAt: Date.now(), ready: false,
         seenKeys: new Set(workspace.blockers().map(q => `q:${q.requestId}`)), replies: 0, workStatus: null, replyNotice: null, checking: false, faults: 0,
         bot: bot ? { conversationId: bot.conversationId, name: bot.name } : null, decisionId: options.decisionId ?? null,
-        incoming: incoming && !!bot, closeReason: null, callerWords: [], provider, firstAudioMs: [], historySinceMs,
+        incoming: incoming && !!bot, closeReason: null, callerWords: new Map(), provider, firstAudioMs: [], historySinceMs,
         phone: options.phone ? { logId: options.phone.logId, sid: null, polling: false, lastPoll: 0 } : null };
       // A phone call is capped well below the browser limit.
       if (call.phone) call.expiresAt = Date.now() + (PHONE_MAX_SECONDS + 60) * 1000;
@@ -328,13 +330,18 @@ export class LiveVoiceService {
             call.consent.begin(message.turn,focus?.decisionId??null,focus?.version??null);
           } catch { this.end(userId,call.id,'interrupted',Date.now(),'question_line_unavailable'); return; }
         }
-        if(call.hotline && message.type==='caller_final' && typeof message.turn==='number' && typeof message.text==='string') call.consent.finish(message.turn,message.text);
         // A call the bot placed is about one question: bind each caller utterance to its current version.
         if(call.incoming && message.type==='caller_turn' && typeof message.turn==='number') {
           const row=this.ctx.db.prepare('SELECT version FROM bot_decisions WHERE id=?').get(call.decisionId) as {version:number}|undefined;
           call.consent.begin(message.turn,call.decisionId,row?.version??null);
         }
-        if(call.incoming && message.type==='caller_final' && typeof message.turn==='number' && typeof message.text==='string') { call.consent.finish(message.turn,message.text); call.callerWords.push(message.text.slice(0,2000)); }
+        if ((call.hotline || call.incoming) && message.type === 'caller_transcript' &&
+            typeof message.turn === 'number' && (message.text === null || typeof message.text === 'string')) {
+          if (call.consent.finish(message.turn, message.text) && call.incoming) {
+            if (message.text === null) call.callerWords.delete(message.turn);
+            else call.callerWords.set(message.turn, message.text.slice(0, 2000));
+          }
+        }
         if (message.type === 'ready') { call.state = 'listening'; call.ready = true; }
         if (message.type === 'first_audio' && typeof message.ms === 'number' && Number.isFinite(message.ms) && call.firstAudioMs.length < 500) call.firstAudioMs.push(Math.max(0, Math.round(message.ms)));
         if (message.type === 'notice_ack' && call.replyNotice && message.noticeId === call.replyNotice.id) {
@@ -372,24 +379,25 @@ export class LiveVoiceService {
             if(hotline && ['send_message','answer','read_chat','search_context','decisions','chats','blockers'].includes(String(message.name))) throw new Error('Use the selected question and its decision thread on the hotline.');
             if(hotline && ['answer_decision','answer_choice'].includes(String(message.name))) {
               const deadline=Date.now()+3000;
-              while(call.consent.pending && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,50));
+              while(call.consent.pending(message.callerTurn) && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,50));
               if(this.calls.get(userId)!==call) throw new Error('Call ended before answer was recorded.');
               hotline.workspace(String(args.decisionId??'')); // Recheck focus after waiting for transcription.
-              call.consent.consume(String(args.decisionId??''),Number(args.version),args.callerQuote);
+              call.consent.consume(message.callerTurn,String(args.decisionId??''),Number(args.version),args.callerQuote);
             }
             if(call.incoming && ['answer_decision','answer_choice','answer_custom'].includes(String(message.name))) {
               const deadline=Date.now()+3000;
-              while(call.consent.pending && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,50));
+              while(call.consent.pending(message.callerTurn) && Date.now()<deadline) await new Promise(resolve=>setTimeout(resolve,50));
               if(this.calls.get(userId)!==call) throw new Error('Call ended before answer was recorded.');
               if(String(args.decisionId??'')!==call.decisionId) throw new Error('This call is only about the question you called to ask.');
-              call.consent.consume(call.decisionId!,Number(args.version),args.callerQuote);
+              call.consent.consume(message.callerTurn,call.decisionId!,Number(args.version),args.callerQuote);
+              const callerWords = [...call.callerWords.values()];
               if(message.name!=='answer_custom') {
                 const row=this.ctx.db.prepare('SELECT proposal_json FROM bot_decisions WHERE id=?').get(call.decisionId) as {proposal_json:string};
-                const extra=unofferedNumbers(call.callerWords,row.proposal_json);
+                const extra=unofferedNumbers(callerWords,row.proposal_json);
                 if(extra.length) throw new Error(`The caller said ${extra.join(', ')}, which is not in any offered option. Do not pick the nearest option. Tell the caller their value differs from the options and record their own words with answer_custom, or ask them to clarify.`);
               }
               // The record carries what the caller actually said, not only the agent's summary.
-              args.text=`${String(args.text??'').slice(0,3000)}\n[Caller's words on this call: ${call.callerWords.slice(-6).map(w=>JSON.stringify(w)).join(' ')}]`;
+              args.text=`${String(args.text??'').slice(0,3000)}\n[Caller's words on this call: ${callerWords.slice(-6).map(w=>JSON.stringify(w)).join(' ')}]`;
             }
             switch (message.name) {
               case 'voice_preferences': return manageVoicePreferences(this.ctx.db, userId, args);

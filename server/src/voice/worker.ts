@@ -14,6 +14,7 @@ import { voiceFailureCode } from './failure.js';
 import { callVoiceSchema } from './voices.js';
 import { grokVoice, spokenDispatchResult, voiceProviderSchema } from './provider.js';
 import { NoticeQueue } from './noticeQueue.js';
+import { CallerTurns, DecisionGrokModel, DecisionOpenAIModel } from './callerTurns.js';
 
 initializeLogger({ pretty: false, level: 'silent' });
 const room = new Room();
@@ -22,12 +23,13 @@ let started = false;
 let stopping = false;
 const pending = new Map<string, (result: unknown) => void>();
 const send = (message: unknown) => { if (process.connected) process.send?.(message); };
+const callerTurns = new CallerTurns(send);
 async function call(name: string, args: unknown = {}) {
   const id = randomUUID();
   return new Promise<unknown>(resolve => {
     const timer = setTimeout(() => { pending.delete(id); resolve({ error: 'Request timed out. Check the saved decision before retrying.' }); }, 25_000);
     pending.set(id, result => { clearTimeout(timer); resolve(result); });
-    send({ type: 'tool', id, name, args });
+    send({ type: 'tool', id, name, args, callerTurn: callerTurns.turn });
   });
 }
 async function stop() {
@@ -97,8 +99,7 @@ process.on('message', (raw: unknown) => {
       // which answers over a caller who pauses mid-thought; wait longer, as semantic_vad does below.
       turnDetection: { type: 'server_vad', threshold: 0.5, prefix_padding_ms: 300, silence_duration_ms: 700, create_response: true, interrupt_response: true },
       inputAudioTranscription: { model: 'grok-transcribe' }, maxSessionDuration: 50 * 60 * 1000 };
-    const model = config.provider === 'grok' ? new xaiRealtime.RealtimeModel(grokOptions)
-    : new realtime.RealtimeModel({ apiKey: config.apiKey, model: 'gpt-realtime', voice: config.voice,
+    const openAIOptions: ConstructorParameters<typeof realtime.RealtimeModel>[0] = { apiKey: config.apiKey, model: 'gpt-realtime', voice: config.voice,
       // OpenAI owns interruption onset in this pipeline; AgentSession's local
       // minimum-duration/word settings do not gate server speech_started events.
       // Near-field filtering suits phone/headset mics. A higher onset threshold
@@ -107,7 +108,11 @@ process.on('message', (raw: unknown) => {
       // Semantic turn detection waits for a finished thought, so a pause mid-sentence
       // or a filler sound no longer makes the agent answer over the caller.
       turnDetection: { type: 'semantic_vad', eagerness: 'low', create_response: true, interrupt_response: true },
-      inputAudioTranscription: { model: 'gpt-4o-mini-transcribe', language: 'en' }, maxSessionDuration: 50 * 60 * 1000 });
+      inputAudioTranscription: { model: 'gpt-4o-mini-transcribe', language: 'en' }, maxSessionDuration: 50 * 60 * 1000 };
+    const guardConsent = config.decisionCall || config.mode === 'hotline';
+    const model = config.provider === 'grok'
+      ? (guardConsent ? new DecisionGrokModel(grokOptions, callerTurns) : new xaiRealtime.RealtimeModel(grokOptions))
+      : (guardConsent ? new DecisionOpenAIModel(openAIOptions, callerTurns) : new realtime.RealtimeModel(openAIOptions));
     session = new voice.AgentSession({ llm: model });
     const bot = config.mode === 'bot';
     const hotline = config.mode === 'hotline';
@@ -152,7 +157,7 @@ process.on('message', (raw: unknown) => {
         parameters: z.object({ decisionId: z.string(), version: z.number().int(), requestId: z.string(), body: z.string() }),
         execute: async args => call('edit_reply', args) });
       tools.answer_decision = llm.tool({ description: 'Required for explicit spoken approval: atomically claim an available shared card and record the caller’s decision, with no further UI click. Do not post an approval as discussion instead. Only after they clearly state approve, reject, defer or withdraw and you repeated it back. Use the exact decisionId and version from read_decision. text is their reasoning in their words; conditional future actions do not widen the current approval.',
-        parameters: z.object({ decisionId: z.string(), version: z.number().int(), action: z.enum(['approve', 'reject', 'defer', 'withdraw']), text: z.string(), callerQuote:z.string().optional().describe('Hotline: quote the entire latest caller utterance verbatim. It must be a fresh explicit answer to this exact question; never reuse earlier speech.'), scope: z.enum(['this_case', 'standing_rule']).default('this_case') }),
+        parameters: z.object({ decisionId: z.string(), version: z.number().int(), action: z.enum(['approve', 'reject', 'defer', 'withdraw']), text: z.string(), callerQuote:(guardConsent ? z.string() : z.string().optional()).describe('Quote the entire latest caller utterance verbatim. It must be a fresh explicit answer to this exact question; never reuse earlier speech.'), scope: z.enum(['this_case', 'standing_rule']).default('this_case') }),
         execute: async args => call('answer_decision', args) });
     } else {
       tools.list_chats = llm.tool({ description: 'List recent chats to find relevant context.', execute: async () => call('chats') });
@@ -164,7 +169,7 @@ process.on('message', (raw: unknown) => {
       tools.end_hotline=llm.tool({description:'End the call only when the caller asks to stop. Unanswered questions remain pending.',execute:async()=>call('end_hotline')});
       tools.discuss_decision=llm.tool({description:'Post the caller’s follow-up to the selected question’s original owning bot, never another bot. Does not approve anything.',parameters:z.object({decisionId:z.string(),text:z.string(),factCheck:z.boolean().nullish()}),execute:async args=>call('discuss_decision',args)});
     }
-    if(bot || hotline) tools.answer_choice=llm.tool({description:'Record an explicitly selected option using the exact choice ID and current version from read_decision, after repeating it back. No inference from silence or questions. Existing authorization checks apply.',parameters:z.object({decisionId:z.string(),version:z.number().int(),choiceId:z.string(),text:z.string(),callerQuote:z.string().optional().describe('Hotline: entire latest caller utterance verbatim, including their explicit selection. Must be fresh for this exact question.')}),execute:async args=>call('answer_choice',args)});
+    if(bot || hotline) tools.answer_choice=llm.tool({description:'Record an explicitly selected option using the exact choice ID and current version from read_decision, after repeating it back. No inference from silence or questions. Existing authorization checks apply.',parameters:z.object({decisionId:z.string(),version:z.number().int(),choiceId:z.string(),text:z.string(),callerQuote:(guardConsent ? z.string() : z.string().optional()).describe('Entire latest caller utterance verbatim, including their explicit selection. Must be fresh for this exact question.')}),execute:async args=>call('answer_choice',args)});
     // The agent hangs up only after it has finished speaking, so its last words are not cut off.
     let endRequested = false; let endGeneration=0;
     const hangUp = () => {if(endRequested)send({ type: 'tool', id: randomUUID(), name: 'end_call', args: {} });};
@@ -182,18 +187,17 @@ process.on('message', (raw: unknown) => {
     if (config.phone || config.opening) tools.end_call = llm.tool({ description: 'End the call only when the caller is finished or asks to hang up. A reminder, recorded decision or topic change does not end the conversation. Stay for questions and new instructions.',
       execute: async () => { endRequested = true;const generation=++endGeneration;setTimeout(()=>{if(generation===endGeneration)hangUp();}, 12_000).unref(); return { ok: true, note: 'The call ends after your goodbye, when the caller is done.' }; } });
     agent = new voice.Agent({ instructions: config.instructions + voiceStyleInstructions(config.preferences, config.opening), tools });
-    let callerTurn=0;
     // Perceived latency: from the caller going quiet (or the greeting request) to the agent's first audio.
     let awaitingAudioSince: number | null = null;
-    const pendingCallerTurns:number[]=[];
-    const transcribedItems=new Set<string>();
-    session.on(voice.AgentSessionEventTypes.UserStateChanged,event=>{notices.noteSpeech();lastSpeechAt=Date.now();if(event.newState==='speaking'){awaitingAudioSince=null;spokeSinceCaller=false;}else if(event.oldState==='speaking')awaitingAudioSince=Date.now();if(event.newState==='speaking'){endRequested=false;endGeneration++;callerTurn++;pendingCallerTurns.push(callerTurn);send({type:'caller_turn',turn:callerTurn});}});
-    session.on(voice.AgentSessionEventTypes.UserInputTranscribed,event=>{
-      if(!event.isFinal || (event.itemId && transcribedItems.has(event.itemId)))return;
-      if(event.itemId)transcribedItems.add(event.itemId);
-      // A late transcript must never be assigned to a newer utterance/question.
-      const turn=pendingCallerTurns.shift();
-      if(turn!==undefined)send({type:'caller_final',turn,text:event.transcript});
+    session.on(voice.AgentSessionEventTypes.UserStateChanged, event => {
+      notices.noteSpeech();
+      lastSpeechAt = Date.now();
+      if (event.newState === 'speaking') {
+        awaitingAudioSince = null;
+        spokeSinceCaller = false;
+        endRequested = false;
+        endGeneration++;
+      } else if (event.oldState === 'speaking') awaitingAudioSince = Date.now();
     });
     session.on(voice.AgentSessionEventTypes.ConversationItemAdded, ({ item }) => {
       if (item.type === 'message' && (item.role === 'user' || item.role === 'assistant') && item.textContent) {
