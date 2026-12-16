@@ -408,6 +408,133 @@ describe('human priority and lane parity', () => {
       }
     });
 
+    // Build #1283: a bot lane's wake-ups age too, so a steady stream of aged sibling messages cannot starve them.
+    const ageWhere = (conversationId: string, minutes: number) =>
+      db.prepare(`UPDATE queued_messages SET created_at=datetime('now','-${minutes} minutes') WHERE conversation_id=?`).run(conversationId);
+    const ageRow = (prompt: string, minutes: number) =>
+      db.prepare(`UPDATE queued_messages SET created_at=datetime('now','-${minutes} minutes') WHERE prompt LIKE ?`).run(`%${prompt}%`);
+
+    it('runs a bot-lane wake-up that has waited 30 minutes before a sibling message that has waited 12', async () => {
+      const { turns, adapter } = fakeProvider();
+      const { manager } = managerWith(adapter);
+      const lane = enable();
+      const coord = row(ensureCoordination(db, row('anna'), row('clara')).lane.conversation_id);
+      expect(manager.deliverWakeup(coord, 'Anna asks', 'w-hold', 1).disposition).toBe('running');
+      await tick();
+      expect(manager.deliverWakeup(lane, 'Hourly re-check', 'w-lane', 1).disposition).toBe('queued');
+      expect(manager.postMessage(coord, 'Voice alert', 1, fromAnna).disposition).toBe('queued');
+      ageWhere(lane.id, 31);
+      ageWhere(coord.id, 12);
+      turns[0]!.finish();
+      await tick();
+      expect(turns).toHaveLength(2);
+      expect(turns[1]!.spec.nativeSessionId).toBe(lane.native_session_id);
+      // The sibling message runs right after.
+      turns[1]!.finish();
+      await tick();
+      expect(turns).toHaveLength(3);
+      expect(turns[2]!.spec.nativeSessionId).toBe(coord.native_session_id);
+      for (const t of turns) t.finish();
+      await tick();
+    });
+
+    it('still lets a 12-minute sibling message go before a 5-minute wake-up', async () => {
+      const { turns, adapter } = fakeProvider();
+      const { manager } = managerWith(adapter);
+      const lane = enable();
+      const coord = row(ensureCoordination(db, row('anna'), row('clara')).lane.conversation_id);
+      expect(manager.deliverWakeup(coord, 'Anna asks', 'w-hold', 1).disposition).toBe('running');
+      await tick();
+      manager.deliverWakeup(lane, 'Hourly re-check', 'w-lane', 1);
+      manager.postMessage(coord, 'Voice alert', 1, fromAnna);
+      ageWhere(lane.id, 5);
+      ageWhere(coord.id, 12);
+      turns[0]!.finish();
+      await tick();
+      expect(turns).toHaveLength(2);
+      expect(turns[1]!.spec.nativeSessionId).toBe(coord.native_session_id);
+      for (const t of turns) t.finish();
+      await tick();
+    });
+
+    it('runs a 30-minute wake-up within one slot turnover despite continuous aged sibling inflow', async () => {
+      const { turns, adapter } = fakeProvider();
+      const { manager } = managerWith(adapter);
+      const lane = enable();
+      const coord = row(ensureCoordination(db, row('anna'), row('clara')).lane.conversation_id);
+      expect(manager.deliverWakeup(coord, 'Anna asks', 'w-hold', 1).disposition).toBe('running');
+      await tick();
+      manager.deliverWakeup(lane, 'Hourly re-check', 'w-lane', 1);
+      for (const n of [1, 2, 3]) manager.postMessage(coord, `Alert copy ${n}`, 1, fromAnna);
+      ageRow('Alert copy 1', 25);
+      ageRow('Alert copy 2', 20);
+      ageRow('Alert copy 3', 15);
+      ageWhere(lane.id, 20);
+      // At 20 minutes the wake-up still yields to the 25-minute message.
+      turns[0]!.finish();
+      await tick();
+      expect(turns).toHaveLength(2);
+      expect(turns[1]!.spec.nativeSessionId).toBe(coord.native_session_id);
+      // More aged copies keep arriving; once the wake-up passes 30 minutes it takes the next free slot.
+      manager.postMessage(coord, 'Alert copy 4', 1, fromAnna);
+      ageRow('Alert copy 4', 29);
+      ageWhere(lane.id, 31);
+      turns[1]!.finish();
+      await tick();
+      expect(turns).toHaveLength(3);
+      expect(turns[2]!.spec.nativeSessionId).toBe(lane.native_session_id);
+      for (const t of turns) t.finish();
+      await tick();
+    });
+
+    it('runs the oldest aged head first among several idle sibling sessions', async () => {
+      db.prepare("INSERT INTO conversations(id,assistant_id,user_id,title,provider,native_session_id,channel,visibility) VALUES('sage',1,1,'sage','claude','session-sage','web','team')").run();
+      db.prepare("INSERT INTO bot_registrations(conversation_id,name,active,registered_by) VALUES('sage','Sage',1,1)").run();
+      const { turns, adapter } = fakeProvider();
+      const { manager } = managerWith(adapter);
+      const lane = enable();
+      const fromAnnaCoord = row(ensureCoordination(db, row('anna'), row('clara')).lane.conversation_id);
+      const fromSageCoord = row(ensureCoordination(db, row('sage'), row('clara')).lane.conversation_id);
+      expect(manager.deliverWakeup(lane, 'Long re-check', 'w-hold', 1).disposition).toBe('running');
+      await tick();
+      manager.postMessage(fromAnnaCoord, 'Anna: newer', 1, fromAnna);
+      manager.postMessage(fromSageCoord, 'Sage: older', 1, { kind: 'agent', from: 'Sage', to: 'Clara', sourceConversationId: 'sage' });
+      ageWhere(fromAnnaCoord.id, 12);
+      ageWhere(fromSageCoord.id, 40);
+      turns[0]!.finish();
+      await tick();
+      expect(turns).toHaveLength(2);
+      expect(turns[1]!.spec.nativeSessionId).toBe(fromSageCoord.native_session_id);
+      turns[1]!.finish();
+      await tick();
+      expect(turns).toHaveLength(3);
+      expect(turns[2]!.spec.nativeSessionId).toBe(fromAnnaCoord.native_session_id);
+      for (const t of turns) t.finish();
+      await tick();
+    });
+
+    it('starts a wake-up on its own once it has waited 30 minutes, without waiting for a task turn to end', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: Date.now() });
+      try {
+        const { turns, adapter } = fakeProvider();
+        const { manager } = managerWith(adapter);
+        const lane = enable();
+        const chat = tasksFor(1);
+        manager.deliverWakeup(chat(0), 'Long re-check', 'w-long', 1);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(manager.deliverWakeup(lane, 'Hourly re-check', 'w-lane', 1).disposition).toBe('queued');
+        await vi.advanceTimersByTimeAsync(29 * 60_000);
+        expect(turns).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(2 * 60_000);
+        expect(turns).toHaveLength(2);
+        expect(turns[1]!.spec.nativeSessionId).toBe(lane.native_session_id);
+        for (const t of turns) t.finish();
+        await vi.advanceTimersByTimeAsync(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('keeps the last task slot free from wake-ups while a message waits in a task chat', async () => {
       const { turns, adapter } = fakeProvider();
       const { manager } = managerWith(adapter);

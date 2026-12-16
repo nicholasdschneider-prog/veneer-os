@@ -153,6 +153,8 @@ interface LiveTurn {
 
 /** After this wait, a bot's incoming message runs ahead of its newer scheduled wake-ups. */
 export const INCOMING_AGED_MS = 10 * 60_000;
+/** After this wait, a bot's queued wake-up is aged too: it stops yielding to newer aged work in sibling sessions. */
+export const WAKEUP_AGED_MS = 30 * 60_000;
 
 /** A message waiting behind the in-flight turn. `id` is its durable
  * queued_messages row (deleted when the message is shifted into a turn); null
@@ -1552,12 +1554,27 @@ export function createConversationManager({
     return Number.isFinite(waited) ? waited : null;
   }
   /** Retry a held lane once its incoming head ages past the threshold, even if no sibling turn ends first. */
-  function retryWhenAged(conv: ConversationRow, waitedMs: number): void {
+  /** Milliseconds a queued wake-up (with a durable row) has waited, or null for anything else. */
+  function wakeupWaitMs(item: QueuedMessageWork | undefined): number | null {
+    if (!item || item.id === null || item.origin?.kind !== 'wakeup') return null;
+    const row = queuedCreatedStmt.get(item.id) as { created_at: string } | undefined;
+    const waited = row ? Date.now() - Date.parse(`${row.created_at.replace(' ', 'T')}Z`) : NaN;
+    return Number.isFinite(waited) ? waited : null;
+  }
+  /** How long a bot session's head has waited and whether that counts as aged for family fairness. */
+  function headAge(item: QueuedMessageWork | undefined): { waited: number; threshold: number; aged: boolean } | null {
+    const incoming = incomingWaitMs(item);
+    if (incoming !== null) return { waited: incoming, threshold: INCOMING_AGED_MS, aged: incoming >= INCOMING_AGED_MS };
+    const wake = wakeupWaitMs(item);
+    if (wake !== null) return { waited: wake, threshold: WAKEUP_AGED_MS, aged: wake >= WAKEUP_AGED_MS };
+    return null;
+  }
+  function retryWhenAged(conv: ConversationRow, waitedMs: number, thresholdMs = INCOMING_AGED_MS): void {
     if (agedRetry.has(conv.id)) return;
     const timer = setTimeout(() => {
       agedRetry.delete(conv.id);
       void runNext(conv);
-    }, Math.max(0, INCOMING_AGED_MS - waitedMs) + 50);
+    }, Math.max(0, thresholdMs - waitedMs) + 50);
     timer.unref?.();
     agedRetry.set(conv.id, timer);
   }
@@ -1754,34 +1771,39 @@ export function createConversationManager({
         })) return;
       }
     } else if (!humanFirst(conv.id)) {
-      // Bot sessions of one bot take turns. Incoming work that has waited INCOMING_AGED_MS stops waiting for the
-      // bot's task chats (their wake-ups can keep every slot busy for hours) and waits only for its main chat,
-      // huddles and coordination lanes.
-      const waited = incomingWaitMs(entry.queue[0]);
-      const aged = waited !== null && waited >= INCOMING_AGED_MS;
+      // Bot sessions of one bot take turns. Incoming work that has waited INCOMING_AGED_MS, or a wake-up that has
+      // waited WAKEUP_AGED_MS, stops waiting for the bot's task chats (their wake-ups can keep every slot busy for
+      // hours) and waits only for its main chat, huddles and coordination lanes.
+      const own = headAge(entry.queue[0]);
+      const aged = own?.aged ?? false;
       const blockers = family.filter(id => id !== conv.id && (entryFor(id).turn || entryFor(id).maintenance));
       if (blockers.some(id => !aged || id === lane?.owner_id || !taskService.taskOfLane(id))) {
-        if (waited !== null && !aged) retryWhenAged(conv, waited);
+        if (own && !aged) retryWhenAged(conv, own.waited, own.threshold);
         return;
       }
-      // Aged incoming work in another bot session goes before this session's newer or scheduled work.
-      // Otherwise a lane that runs wake-ups back to back (the bot lane) restarts before an idle sibling
-      // is kicked, and a coordination lane holding another bot's messages starves indefinitely.
-      if (!aged) {
-        const starved = family.find(id => {
-          if (id === conv.id || id === lane?.owner_id || taskService.taskOfLane(id)) return false;
-          const e = entryFor(id);
-          if (e.turn || e.maintenance || failedTurnStmt.get(id)) return false;
-          const w = incomingWaitMs(e.queue[0]);
-          return w !== null && w >= INCOMING_AGED_MS;
-        });
-        if (starved) {
-          const next = db.prepare('SELECT * FROM conversations WHERE id=?').get(starved) as ConversationRow | undefined;
-          if (next) {
-            if (waited !== null) retryWhenAged(conv, waited);
-            void runNext(next);
-            return;
-          }
+      // Aged work in another bot session goes before this session's newer or scheduled work, and among aged
+      // heads the one that has waited longest runs first. Otherwise a lane that runs wake-ups back to back (the
+      // bot lane) restarts before an idle sibling is kicked, a coordination lane holding another bot's messages
+      // starves, or a steady stream of aged coordination messages starves the bot lane's wake-ups forever.
+      // Only sessions with something queued are inspected: a bot can own thousands of idle lanes.
+      let starved: string | undefined;
+      let oldest = aged && own ? own.waited : -1;
+      for (const id of family) {
+        if (id === conv.id || id === lane?.owner_id) continue;
+        const e = entryFor(id);
+        if (!e.queue.length || e.turn || e.maintenance) continue;
+        const other = headAge(e.queue[0]);
+        if (!other?.aged || other.waited <= oldest) continue;
+        if (taskService.taskOfLane(id) || failedTurnStmt.get(id)) continue;
+        starved = id;
+        oldest = other.waited;
+      }
+      if (starved) {
+        const next = db.prepare('SELECT * FROM conversations WHERE id=?').get(starved) as ConversationRow | undefined;
+        if (next) {
+          if (own && !aged) retryWhenAged(conv, own.waited, own.threshold);
+          void runNext(next);
+          return;
         }
       }
     }
