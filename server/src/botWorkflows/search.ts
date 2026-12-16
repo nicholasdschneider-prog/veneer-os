@@ -1,3 +1,5 @@
+import { Worker } from 'node:worker_threads';
+import { createRequire } from 'node:module';
 import crypto from 'node:crypto';
 import type { AppContext } from '../context.js';
 import type { UserRow, ConversationRow } from '../db/db.js';
@@ -20,7 +22,7 @@ export function indexDocument(
   href: string,
 ) {
   const clean = sanitizeMemoryText(body).slice(0, 100000);
-  if (!clean.trim()) return;
+  // Empty documents still record progress, avoiding a permanently dirty row.
   ctx.db
     .prepare(
       `INSERT INTO bot_search_documents(id,conversation_id,kind,body,at,href) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body,at=excluded.at,href=excluded.href
@@ -29,7 +31,7 @@ export function indexDocument(
     .run(id, c, kind, clean, at, href);
 }
 /** Writes per transaction, so a large backfill never holds the write lock for long. */
-const INDEX_BATCH = 200;
+const INDEX_BATCH = 8;
 
 /**
  * Index what is new in a chat. The write lock and the runner's event loop are
@@ -97,7 +99,7 @@ export async function tickSearch(ctx: AppContext) {
   // Upserts are restricted to changed rows. Never index raw proposal metadata or tool payloads.
   for (const d of ctx.db
     .prepare(
-      `SELECT d.* FROM bot_decisions d LEFT JOIN bot_search_documents s ON s.id='decision:'||d.id WHERE s.id IS NULL OR s.at<d.updated_at`,
+      `SELECT d.* FROM bot_decisions d LEFT JOIN bot_search_documents s ON s.id='decision:'||d.id WHERE s.id IS NULL OR s.at<d.updated_at ORDER BY d.updated_at,d.id LIMIT 32`,
     )
     .all() as {
     id: string;
@@ -117,6 +119,7 @@ export async function tickSearch(ctx: AppContext) {
     ]
       .filter((v) => typeof v === 'string')
       .join('\n');
+    await new Promise<void>(resolve => setImmediate(resolve));
     indexDocument(
       ctx,
       `decision:${d.id}`,
@@ -129,7 +132,7 @@ export async function tickSearch(ctx: AppContext) {
   }
   for (const m of ctx.db
     .prepare(
-      `SELECT m.*,h.lead_conversation_id FROM huddle_messages m JOIN huddles h ON h.id=m.huddle_id LEFT JOIN bot_search_documents s ON s.id='huddle:'||m.id WHERE s.id IS NULL`,
+      `SELECT m.*,h.lead_conversation_id FROM huddle_messages m JOIN huddles h ON h.id=m.huddle_id LEFT JOIN bot_search_documents s ON s.id='huddle:'||m.id WHERE s.id IS NULL ORDER BY m.created_at,m.id LIMIT 32`,
     )
     .all() as {
     id: string;
@@ -138,7 +141,8 @@ export async function tickSearch(ctx: AppContext) {
     body: string;
     created_at: string;
     seq: number;
-  }[])
+  }[]) {
+    await new Promise<void>(resolve => setImmediate(resolve));
     indexDocument(
       ctx,
       `huddle:${m.id}`,
@@ -148,6 +152,7 @@ export async function tickSearch(ctx: AppContext) {
       m.created_at,
       `#/huddles/${m.huddle_id}?message=${m.id}`,
     );
+  }
 }
 /**
  * Most FTS candidates a single search ranks before access checks. Broad terms
@@ -171,6 +176,7 @@ export function searchWork(
   query: string,
   offset = 0,
   source?: string,
+  ranked?: number[],
 ) {
   const words = (query.match(/[\p{L}\p{N}_]+/gu) ?? [])
     .filter((t) => [...t].length >= SEARCH_MIN_TOKEN)
@@ -184,7 +190,7 @@ export function searchWork(
     : '';
   const scope = `(c.visibility='team' OR c.user_id=${user.id}) AND ${businessScopeSql(user)} AND ${businessAgentSql(ctx.db, source)}`;
   // Ties break on newest rowid, so paging is stable.
-  const candidates = (
+  const candidates = ranked ?? (
     ctx.db
       .prepare(
         'SELECT rowid AS rid FROM bot_search_fts WHERE bot_search_fts MATCH ? ORDER BY rank, rowid DESC LIMIT ?',
@@ -241,4 +247,42 @@ function indexingCount(ctx: AppContext, scope: string) {
       )
       .get() as { n: number }
   ).n;
+}
+
+/** One CPU-heavy FTS ranking per database; no document bodies or authority cross the worker. */
+const rankingQueues = new WeakMap<object, Promise<unknown>>();
+const rankingDepth = new WeakMap<object, number>();
+export async function searchWorkCooperative(ctx: AppContext, user: UserRow, query: string, offset=0, source?: string) {
+  const depth=rankingDepth.get(ctx.db) ?? 0;
+  if(depth>=8) throw new Error('Search capacity reached; try again later');
+  rankingDepth.set(ctx.db,depth+1);
+  const previous = rankingQueues.get(ctx.db) ?? Promise.resolve();
+  const task = previous.catch(() => {}).then(async () => {
+    const words = (query.match(/[\p{L}\p{N}_]+/gu) ?? []).filter(t => [...t].length >= SEARCH_MIN_TOKEN).slice(0,12);
+    if (!words.length) return searchWork(ctx,user,query,offset,source,[]);
+    const match = words.map(t => '"'+t.replaceAll('"','""')+'"*').join(' AND ');
+    // In-memory fixture databases keep the synchronous contract; production always uses a file.
+    if (!ctx.db.name || ctx.db.name === ':memory:') {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      return searchWork(ctx,user,query,offset,source);
+    }
+    const candidates = await new Promise<number[]>((resolve,reject) => {
+      const worker = new Worker(`
+        const {parentPort,workerData}=require('node:worker_threads');
+        const Database=require(workerData.module);
+        const db=new Database(workerData.file,{readonly:true,fileMustExist:true});
+        try { parentPort.postMessage(db.prepare('SELECT rowid AS rid FROM bot_search_fts WHERE bot_search_fts MATCH ? ORDER BY rank, rowid DESC LIMIT ?').all(workerData.match,workerData.cap).map(r=>r.rid)); }
+        finally { db.close(); }
+      `,{eval:true,workerData:{module:createRequire(import.meta.url).resolve('better-sqlite3'),file:ctx.db.name,match,cap:SEARCH_CANDIDATE_CAP}});
+      const deadline=setTimeout(()=>{void worker.terminate().then(()=>reject(new Error('Search ranking deadline exceeded')),reject);},30000);
+      let received=false;
+      worker.once('message',value=>{received=true;clearTimeout(deadline);resolve(value);});
+      worker.once('error',error=>{clearTimeout(deadline);reject(error);});
+      worker.once('exit',code=>{clearTimeout(deadline);if(code!==0 || !received)reject(new Error('Search ranking unavailable'));});
+    });
+    // All scope, membership and body reads remain fresh on the owning connection.
+    return searchWork(ctx,user,query,offset,source,candidates);
+  });
+  rankingQueues.set(ctx.db,task);
+  try { return await task; } finally { rankingDepth.set(ctx.db,(rankingDepth.get(ctx.db) ?? 1)-1); if(rankingQueues.get(ctx.db)===task)rankingQueues.delete(ctx.db); }
 }

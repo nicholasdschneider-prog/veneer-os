@@ -127,7 +127,7 @@ export function createBotsRouter(ctx: AppContext, deps: { evidenceFetchers?: Evi
       // The bot dock only needs the roster, whose badges read waiting and blocked
       // questions alone: skip building views of every past decision.
       const roster = req.query.view === 'roster' && !conversation;
-      const allDecisions = sharedWebOperationMetrics().measure('bots_list', () => roster ? s.listInStates(a, ['needs_input', 'blocked']) : s.list(a, 'all', conversation ?? undefined));
+      const allDecisions = await sharedWebOperationMetrics().measureAsync('bots_list', () => s.listCooperative(a, roster ? ['needs_input', 'blocked'] : undefined, conversation ?? undefined));
       const decisions = roster ? [] : s.filterList(a, allDecisions, String(req.query.filter ?? 'all')).filter(d => inTeam(d.conversation_id));
       if (conversation) {
         res.json({ bots: [], decisions, approvers: [], teams: teams.list(a) });

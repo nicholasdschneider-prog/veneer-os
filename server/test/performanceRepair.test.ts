@@ -70,7 +70,7 @@ describe('search index cost', () => {
     const run = db.transaction.bind(db);
     db.transaction = ((fn: (batch: ConversationEvent[]) => void) => run((batch: ConversationEvent[]) => { transactions.push(batch.length); fn(batch); })) as typeof db.transaction;
     await indexConversation(ctx, conv);
-    expect(Math.max(...transactions)).toBe(200);
+    expect(Math.max(...transactions)).toBeLessThanOrEqual(8);
     expect(db.prepare('SELECT COUNT(*) AS n FROM bot_search_documents').get()).toEqual({ n: 600 });
   });
 });

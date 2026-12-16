@@ -68,3 +68,60 @@ At 18:08:18Z the scoped installer successfully reloaded only the independent wat
 - [Employee and resumed-agent watchdog guide checks](/Users/archerclawdington/veneer-os/server/test/botFeatureGuide.test.ts).
 - [Bounded phase collector and sanitizer](/Users/archerclawdington/veneer-os/server/src/ops/webOperationMetrics.ts), [phase and atomic-publication tests](/Users/archerclawdington/veneer-os/server/test/webOperationMetrics.test.ts).
 - [Bounded reads](/Users/archerclawdington/veneer-os/web/src/lib/boundedRead.ts), [bounded-read tests](/Users/archerclawdington/veneer-os/web/src/lib/boundedRead.test.ts), [Bots screen](/Users/archerclawdington/veneer-os/web/src/screens/Bots.tsx), [read API](/Users/archerclawdington/veneer-os/web/src/lib/bots.ts), [call polling](/Users/archerclawdington/veneer-os/web/src/components/BotCalls.tsx).
+
+## December 16 bounded reads (build #1287, deployment pending)
+
+Sampled replacement-web evidence reported bots_list synchronous time 18,279 ms,
+search 8,163 ms, routines 6,594 ms and maximum loop delay 22,833 ms, with direct
+runner health available. The exact timer responsible remains unknown. This repair
+changes only decision-list and workspace-search work; routines and disk monitoring
+remain diagnostic follow-through.
+
+The normal HTTP bot list reads 16 rows at a time in the original created_at DESC,
+id order and yields after each validated/hydrated row. No list read cache or SQL
+cursor survives a yield. Before returning it re-reads authorization, evidence and
+current views cooperatively, preserving response fields and revocation checks.
+Other synchronous service callers retain their existing contract. Concurrent
+updates have the same live-read limitations as other multi-step request reads;
+this is not a transaction-wide snapshot or execution authority.
+
+The normal HTTP workspace search serializes FTS ranking in read-only disposable
+workers per database. The original rank/rowid tie ordering and 1,500-candidate cap
+remain intact; access filtering, body reads, pagination and indexing counts stay
+on the owning connection after ranking. Admission is capped at eight active-or-waiting searches per database. Workers have a 30-second deadline and
+hold no credentials or business authority. In-memory fixtures retain the existing
+synchronous search API. Index maintenance limits changed decision/huddle reads
+to 32 per pass and conversation writes to eight events per transaction, yielding
+between slices. Empty documents record progress to avoid starving later rows.
+
+No restart, activation, runner change, recovery replay or live overload test is
+part of this build. Validation and build outputs use a disposable isolated copy,
+so they cannot be loaded by a live checkout service on respawn.
+
+Changed implementation: [decision service](/Users/archerclawdington/veneer-os/server/src/bots/service.ts),
+[decision HTTP route](/Users/archerclawdington/veneer-os/server/src/bots/routes.ts),
+[search implementation](/Users/archerclawdington/veneer-os/server/src/botWorkflows/search.ts),
+[search HTTP route](/Users/archerclawdington/veneer-os/server/src/botWorkflows/routes.ts),
+[regression tests](/Users/archerclawdington/veneer-os/server/test/cooperativeWebWork.test.ts),
+[guide](/Users/archerclawdington/veneer-os/server/src/featureGuide/catalog.ts).
+
+The shutdown fixture is [cooperativeWebChild.ts](/Users/archerclawdington/veneer-os/server/test/fixtures/cooperativeWebChild.ts); it runs only a synthetic isolated HTTP server and receives SIGTERM only from its test.
+
+Validation includes synthetic histories of 1,200–3,000 decisions with discussion
+history, a 20,000-document search index, concurrent HTTP list/search requests,
+20 repeated health requests (each under a one-second offline ceiling), revocation
+while list work yields, ranking/page parity, and an isolated child web process
+that drains an in-flight list request and exits zero on SIGTERM. These are fixture
+acceptance checks, not proof of live stability or identification of the sampled
+timer. The [existing performance test](/Users/archerclawdington/veneer-os/server/test/performanceRepair.test.ts)
+now asserts the tighter transaction bound. The full suite also exposed a dated
+[Brock test fixture](/Users/archerclawdington/veneer-os/server/test/brockRelay.test.ts)
+that mixed a Dec 8–10 injected clock with SQLite's real Dec 16 creation timestamp;
+only that fixture timestamp was aligned. No Brock product behavior changed.
+
+Final isolated validation passed on Node 24: root typecheck; 119 installer tests;
+3,471 server tests (20 skipped); 1,063 web tests; 67 browser-manager tests; and the
+root production build. The build emitted the existing large-bundle warning.
+No live checkout build output, runtime activation, runner changes, restart or
+business replay was performed. Deployment remains pending explicit maintenance
+authority. The disposable source/build/test copy was removed after completion.

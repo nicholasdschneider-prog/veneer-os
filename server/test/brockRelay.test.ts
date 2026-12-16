@@ -358,6 +358,8 @@ describe('Brock relay', () => {
       expect(pushes).toHaveLength(1);
       respond = () => new Response('down', { status: 503 });
       raise(); await relay.tick();
+      // SQLite defaults use the host clock; align this fixture with the injected clock.
+      db.prepare("UPDATE brock_relay_outbox SET created_at=?").run(new Date(now).toISOString().replace('T',' ').slice(0,19));
       now = Date.parse('2026-12-10T14:30:00Z');
       await h.daily();
       expect(pushes).toHaveLength(2);

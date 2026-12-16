@@ -807,6 +807,34 @@ export function createBotService(source: Database.Database) {
         'INSERT INTO bot_registrations(conversation_id,name,active,registered_by) VALUES(?,?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET name=excluded.name,active=excluded.active',
       ).run(id, name, Number(active), actor.user.id);
     },
+    /** Cooperative HTTP list: no read cache or SQLite cursor crosses a yield. */
+    async listCooperative(actor: Actor, states?: Decision['state'][], conversationId?: string) {
+      const results: ReturnType<typeof view>[] = [];
+      for (const state of states ?? [undefined]) {
+        let cursor: {created_at: string; id: string} | undefined;
+        for (;;) {
+          const clauses: string[] = [], args: string[] = [];
+          if (state) { clauses.push('state=?'); args.push(state); }
+          if (conversationId) { clauses.push('conversation_id=?'); args.push(conversationId); }
+          if (cursor) { clauses.push('(created_at<? OR (created_at=? AND id>?))'); args.push(cursor.created_at,cursor.created_at,cursor.id); }
+          const rows = db.prepare(`SELECT * FROM bot_decisions ${clauses.length ? 'WHERE '+clauses.join(' AND ') : ''} ORDER BY created_at DESC,id LIMIT 16`).all(...args) as Decision[];
+          if (!rows.length) break;
+          for (const row of rows) {
+            listScope(() => admitRows(actor,[row],'all',d => results.push(view(actor,d))));
+            await new Promise<void>(resolve => setImmediate(resolve));
+          }
+          cursor = rows[rows.length-1];
+        }
+      }
+      // Recheck all authorization after yields; never return revoked evidence.
+      const allowed: ReturnType<typeof view>[] = [];
+      for (const result of results) {
+        try { const current=read(actor,result.id); allowed.push(view(actor,current)); }
+        catch (error) { if (!(error instanceof BotError && error.status===404)) throw error; }
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      return allowed;
+    },
     list(actor: Actor, filter = 'all', conversationId?: string) {
       return listScope(() => {
         const decisions: ReturnType<typeof view>[] = [];

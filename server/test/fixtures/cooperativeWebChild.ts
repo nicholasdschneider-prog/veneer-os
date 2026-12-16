@@ -1,0 +1,13 @@
+import express from 'express';
+import {decisionLoad} from './decisionLoad.js';
+import {createBotsRouter} from '../../src/bots/routes.js';
+import {createBotWorkflowsRouter} from '../../src/botWorkflows/routes.js';
+import type {AppContext} from '../../src/context.js';
+const {db,users}=decisionLoad(3000);
+const app=express();app.use((req,_res,next)=>{req.user=users[0]!;next();});
+const ctx={db,manager:{statusOf:async()=>'idle'}} as unknown as AppContext;
+app.use('/api/bots',createBotsRouter(ctx));
+app.use('/api/bot-workflows',createBotWorkflowsRouter(ctx));
+app.get('/healthz',(_req,res)=>res.json({ok:true}));
+const server=app.listen(0,'127.0.0.1',()=>process.send?.({port:(server.address() as {port:number}).port}));
+process.once('SIGTERM',()=>server.close(()=>{db.close();process.exit(0);}));
