@@ -373,6 +373,8 @@ export interface ConversationWakeupRow {
   created_at: string;
   delivered_at: string | null;
   cancelled_at: string | null;
+  /** Set for schedule_wakeup wakes: the wake-up chain this run belongs to. */
+  chain_id?: string | null;
 }
 
 export interface BuildQueueRow {

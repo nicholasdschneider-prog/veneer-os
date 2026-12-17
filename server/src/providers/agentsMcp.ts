@@ -120,6 +120,7 @@ export function codexMcpServers(mcpConfigPath: string | null | undefined): Recor
               tools: {
                 schedule_wakeup: { approval_mode: 'approve' },
                 list_wakeups: { approval_mode: 'approve' },
+                list_wake_chains: { approval_mode: 'approve' },
                 cancel_wakeup: { approval_mode: 'approve' },
               },
             }

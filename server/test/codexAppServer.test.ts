@@ -123,6 +123,7 @@ describe('AppServerClient cleanup (BUG 5)', () => {
     expect(servers.agents?.tools).toEqual({
       schedule_wakeup: { approval_mode: 'approve' },
       list_wakeups: { approval_mode: 'approve' },
+      list_wake_chains: { approval_mode: 'approve' },
       cancel_wakeup: { approval_mode: 'approve' },
     });
     expect(servers.other).not.toHaveProperty('tool_timeout_sec');

@@ -4,6 +4,7 @@ import { createConnectorMailer } from './mail.js';
 import { backfillThreads, getState, setState } from './registry.js';
 import { createJamesRouter } from './routes.js';
 import { JamesLink } from './service.js';
+import { sendPendingEscalations } from '../scheduled/wakeChains.js';
 
 const TICK_MS = 60_000;
 
@@ -43,7 +44,11 @@ export function startJamesLink(ctx: AppContext) {
   const timer = setInterval(() => {
     if (running) return;
     running = true;
-    void link.tick().catch((err: Error) => console.warn('[james-link] tick failed:', err.message)).finally(() => { running = false; });
+    void link.tick().catch((err: Error) => console.warn('[james-link] tick failed:', err.message))
+      // Stopped wake-up chains (including dead-chat stops found by the runner) escalate once.
+      .then(() => sendPendingEscalations(db, (input) => link.systemNotice(input), (m) => console.warn(m)))
+      .catch((err: Error) => console.warn('[james-link] wake-chain escalation failed:', err.message))
+      .finally(() => { running = false; });
   }, TICK_MS);
   timer.unref?.();
   return {

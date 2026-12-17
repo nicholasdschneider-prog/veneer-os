@@ -153,6 +153,40 @@ describe('agent wake-up routes', () => {
     ).toMatchObject({ status: 403 });
   });
 
+  it('refuses the 4th unchanged reschedule of a wake-up chain and lists the chain', async () => {
+    const now = new Date().toISOString();
+    db.prepare(
+      `INSERT INTO wake_chains (id, conversation_id, wake_key, reason, reason_fingerprint, runs, unchanged_runs, last_run_at, created_at, updated_at)
+       VALUES ('chain-1', 'member-chat', 'loop', 'Re-check refund', 'fp', 2, 2, ?, ?, ?)`,
+    ).run(now, now, now);
+    db.prepare(
+      `INSERT INTO conversation_wakeups (id, conversation_id, actor_user_id, wake_key, reason, scheduled_for, status, delivered_at, chain_id)
+       VALUES ('22222222-2222-4222-8222-222222222222', 'member-chat', 1, 'loop', 'Re-check refund', ?, 'delivered', ?, 'chain-1')`,
+    ).run(now, now);
+    db.prepare(
+      "INSERT INTO pending_turns (conversation_id, prompt, origin_json, status) VALUES ('member-chat', 'wake', ?, 'pending')",
+    ).run(JSON.stringify({ kind: 'wakeup', from: 'Bot', to: 'Bot', wakeupId: '22222222-2222-4222-8222-222222222222' }));
+    scheduleWakeup.mockClear();
+    const refused = await call('POST', '/conversations/member-chat/wakeups', 'member-chat', { delaySeconds: 60, reason: 'Re-check refund', key: 'loop' });
+    expect(refused).toMatchObject({
+      status: 409,
+      json: { ok: false, code: 'wake_chain_stopped', error: 'wake-up chain stopped after 3 unchanged runs; escalated to James' },
+    });
+    expect(scheduleWakeup).not.toHaveBeenCalled();
+    const listed = await call('GET', '/conversations/member-chat/wake-chains', 'member-chat');
+    expect(listed.json.chains).toEqual(expect.arrayContaining([expect.objectContaining({ wake_key: 'loop', status: 'stopped', stop_reason: 'unchanged_limit', escalation_status: 'pending' })]));
+    // A member is not an admin; the stopped-chain list is owner/admin only.
+    expect(await call('GET', '/admin/wake-chains')).toMatchObject({ status: 403 });
+    db.prepare("DELETE FROM pending_turns WHERE conversation_id = 'member-chat'").run();
+  });
+
+  it('records mutating agent calls as the side-effect signal', async () => {
+    await call('POST', '/conversations/member-chat/wakeups', 'member-chat', { delaySeconds: 60, reason: 'x', key: 'k2' });
+    await call('POST', '/memory', 'member-chat', { content: 'x' });
+    const rows = db.prepare("SELECT path FROM agent_turn_effects WHERE conversation_id = 'member-chat'").all();
+    expect(rows).toEqual([]);
+  });
+
   it('lists and cancels by exact wake id', async () => {
     expect(await call('GET', '/conversations/member-chat/wakeups', 'member-chat')).toMatchObject({
       status: 200,

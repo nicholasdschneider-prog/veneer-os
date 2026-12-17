@@ -126,6 +126,7 @@ function parseMessageOrigin(value: unknown): MessageOrigin | undefined {
     return {
       kind: candidate.kind,
       ...(candidate.kind === 'wakeup' && typeof candidate.spareRunId === 'string' ? {spareRunId:candidate.spareRunId} : {}),
+      ...(candidate.kind === 'wakeup' && typeof candidate.wakeupId === 'string' ? { wakeupId: candidate.wakeupId.slice(0, 80) } : {}),
       ...(candidate.kind === 'build_queue' && typeof candidate.buildDispatchId === 'string' ? {buildDispatchId:candidate.buildDispatchId} : {}),
       from,
       to,
@@ -2766,7 +2767,7 @@ export function createConversationManager({
       const name = assistantNameFor(conv);
       const origin: MessageOrigin = resultReply
         ? { kind: 'result_reply', from: resultReply.reply.display_name, to: name }
-        : { kind: 'wakeup', from: name, to: name, ...(isHumanTaskNoteWake(db, wakeupId) ? { humanTaskNote: true as const } : {}) };
+        : { kind: 'wakeup', from: name, to: name, wakeupId, ...(isHumanTaskNoteWake(db, wakeupId) ? { humanTaskNote: true as const } : {}) };
       // A scheduler retry must not dismiss a newer human question.
       const newResultReply = !!resultReply && !findInboundReceiptStmt.get(`wakeup:${wakeupId}`);
       const posted = enqueueMessage(conv, text, newResultReply, {

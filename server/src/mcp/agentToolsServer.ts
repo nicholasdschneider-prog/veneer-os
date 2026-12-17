@@ -461,7 +461,7 @@ const TOOLS: ToolDef[] = [
   {
     name: 'schedule_wakeup',
     description:
-      'Persist a one-time wake-up for THIS chat so unfinished work can continue in a new turn after a wait. Use this for monitoring, backoff, or a delayed re-check. Provide exactly one of delay_seconds or run_at. Reusing the same key replaces the prior pending wake with that key, which prevents stale stacked polls. After this succeeds, briefly report the wake time and end the turn. Never use provider-native ScheduleWakeup, Cron*, or Monitor for this purpose.',
+      'Persist a one-time wake-up for THIS chat so unfinished work can continue in a new turn after a wait. Use this for monitoring, backoff, or a delayed re-check. Provide exactly one of delay_seconds or run_at. Reusing the same key replaces the prior pending wake with that key, which prevents stale stacked polls. After this succeeds, briefly report the wake time and end the turn. Never use provider-native ScheduleWakeup, Cron*, or Monitor for this purpose. No silent loops (all bots): when a wake turn reschedules the same key or case, the platform counts the run as unchanged unless it sent, decided, changed a ticket or task status, got a new message, or you pass outcome "changed" with a new change sentence. After 3 unchanged runs in a row the next reschedule is refused ("wake-up chain stopped after 3 unchanged runs; escalated to James") and James gets one escalation; do not work around it with a new key. Before that, act or raise the blocker, and name who_must_act. list_wake_chains shows chains near the limit.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -481,9 +481,22 @@ const TOOLS: ToolDef[] = [
           type: 'string',
           description: 'Future ISO 8601 timestamp with an offset. Do not provide with delay_seconds.',
         },
+        outcome: {
+          type: 'string',
+          enum: ['changed', 'unchanged'],
+          description: 'What this run found, when rescheduling from a wake turn. "changed" needs change; repeating the last change does not count.',
+        },
+        change: { type: 'string', description: 'With outcome "changed": one sentence saying what is new since the last run.' },
+        who_must_act: { type: 'string', description: 'Who must act to unblock the case (a person or bot), included in any escalation to James.' },
       },
       required: ['reason'],
     },
+  },
+  {
+    name: 'list_wake_chains',
+    description:
+      'List THIS chat\'s wake-up chains: active re-check loops with their unchanged-run count (stopped after 3 in a row) and recently stopped chains with their escalation state.',
+    inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'list_wakeups',
@@ -1484,12 +1497,23 @@ async function callTool(
       };
       if (args.delay_seconds !== undefined) body.delaySeconds = Number(args.delay_seconds);
       if (args.run_at !== undefined) body.runAt = String(args.run_at);
+      if (args.outcome !== undefined) body.outcome = String(args.outcome);
+      if (args.change !== undefined) body.change = String(args.change);
+      if (args.who_must_act !== undefined) body.whoMustAct = String(args.who_must_act);
       const result = (await callApi(`/api/conversations/${encodeURIComponent(spawnConversationId)}/wakeups`, {
         method: 'POST',
         body: JSON.stringify(body),
-      })) as { wakeup: Record<string, unknown>; replacedWakeupId?: string | null };
+      })) as {
+        wakeup: Record<string, unknown>;
+        replacedWakeupId?: string | null;
+        chain?: { runs: number; unchanged_runs: number; limit: number; changed: boolean | null };
+      };
       const replacement = result.replacedWakeupId
         ? ` Replaced pending wake ${result.replacedWakeupId}.`
+        : '';
+      const chainNote = result.chain && result.chain.runs > 0
+        ? ` Wake-up chain: run ${result.chain.runs}, ${result.chain.unchanged_runs} of ${result.chain.limit} unchanged in a row` +
+          (result.chain.unchanged_runs >= result.chain.limit - 1 ? ' - the next unchanged run stops this chain and escalates to James; act or raise the blocker now.' : '.')
         : '';
       return {
         content: [
@@ -1497,11 +1521,25 @@ async function callTool(
             type: 'text',
             text:
               `Wake-up persisted for ${String(result.wakeup.scheduled_for ?? '')}. ` +
-              `Wake id: ${String(result.wakeup.id ?? '')}.${replacement}\n` +
+              `Wake id: ${String(result.wakeup.id ?? '')}.${replacement}${chainNote}\n` +
               'This chat will receive a trusted continuation message at that time. End this turn after a concise status update.',
           },
         ],
       };
+    }
+    if (name === 'list_wake_chains') {
+      if (!spawnConversationId) {
+        return { content: [{ type: 'text', text: 'list_wake_chains is unavailable here (no active conversation).' }], isError: true };
+      }
+      const { chains, limit } = (await callApi(
+        `/api/conversations/${encodeURIComponent(spawnConversationId)}/wake-chains`,
+      )) as { limit: number; chains: Record<string, unknown>[] };
+      const lines = chains.map((c) =>
+        c.status === 'active'
+          ? `ACTIVE key=${String(c.wake_key)} runs=${String(c.runs)} unchanged=${String(c.unchanged_runs)}/${limit} who_must_act=${String(c.who_must_act ?? '-')}\n  ${String(c.reason).slice(0, 200)}`
+          : `STOPPED key=${String(c.wake_key)} at ${String(c.stopped_at)} (${String(c.stop_reason)}: ${String(c.stop_detail ?? '')}) escalation=${String(c.escalation_status ?? '-')}\n  ${String(c.reason).slice(0, 200)}`,
+      );
+      return { content: [{ type: 'text', text: lines.length ? lines.join('\n\n') : 'This chat has no wake-up chains.' }] };
     }
     if (name === 'list_wakeups') {
       if (!spawnConversationId) {

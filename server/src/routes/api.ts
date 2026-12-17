@@ -3,6 +3,10 @@ import { BUILD_REFUSAL, buildPassNotice, forwardBuildPass, heldBuildPass, isTech
 import { createJamesNotifyRouter } from '../jamesLink/notifyRoutes.js';
 import { createApprovedActionRouter } from '../jamesLink/approvedActionRoutes.js';
 import { currentJamesLink } from '../jamesLink/index.js';
+import {
+  attachWakeToChain, CHAIN_STOPPED_ERROR, chainView, evaluateWakeSchedule, listChatChains, listStoppedChains,
+  pendingChainWakeups, recordAgentEffect, sendPendingEscalations, UNCHANGED_LIMIT,
+} from '../scheduled/wakeChains.js';
 import { captureHumanMessage } from '../bots/humanMessages.js';
 import { coordinationLane } from '../coordination/store.js';
 import { createCoordinationRouter, sendCoordination } from '../coordination/routes.js';
@@ -283,9 +287,15 @@ const ScheduleWakeupSchema = z
     key: WakeupKeySchema.optional().default('default'),
     delaySeconds: z.number().int().min(1).max(30 * 24 * 60 * 60).optional(),
     runAt: z.string().trim().min(1).max(100).optional(),
+    outcome: z.enum(['changed', 'unchanged']).optional(),
+    change: z.string().trim().max(1000).optional(),
+    whoMustAct: z.string().trim().max(300).optional(),
   })
   .refine((body) => Number(body.delaySeconds !== undefined) + Number(body.runAt !== undefined) === 1, {
     message: 'Provide exactly one of delaySeconds or runAt',
+  })
+  .refine((body) => body.outcome !== 'changed' || (body.change ?? '').length >= 8, {
+    message: 'outcome "changed" needs change: one sentence saying what is new since the last run',
   });
 const WakeupIdSchema = z.string().uuid();
 const RescheduleWakeupSchema = z
@@ -790,6 +800,25 @@ export function createApiRouter(ctx: AppContext): Router {
       req.spareRunId = identity.spareRunId;
       next();
     })().catch(() => res.status(500).json({ ok: false, error: 'Identity resolution failed' }));
+  });
+
+  // Wake-up chains: remember which mutating calls an agent chat made (path and
+  // status value only), the platform's "did this run change anything" signal.
+  router.use((req, res, next) => {
+    const agentConversation = req.agentExecutionConversationId ?? req.agentConversationId;
+    if (agentConversation && req.method !== 'GET' && req.method !== 'HEAD') {
+      const path = req.path;
+      const status = (req.body as { status?: unknown } | undefined)?.status;
+      res.on('finish', () => {
+        if (res.statusCode >= 400) return;
+        try {
+          recordAgentEffect(db, { conversationId: agentConversation, method: req.method, path, status });
+        } catch (err) {
+          console.warn(`[wake-chain] effect record failed: ${(err as Error).message}`);
+        }
+      });
+    }
+    next();
   });
 
   router.get('/me', (req, res) => {
@@ -3267,17 +3296,58 @@ export function createApiRouter(ctx: AppContext): Router {
         return;
       }
     }
+    const executionId = req.agentExecutionConversationId ?? row.id;
+    // Wake-up chains (all bots): refuse a 4th reschedule after 3 runs with no change.
+    const chain = evaluateWakeSchedule(db, {
+      conversationId: executionId, key: body.data.key, reason: body.data.reason,
+      outcome: body.data.outcome, change: body.data.change, whoMustAct: body.data.whoMustAct,
+    });
+    if (!chain.ok) {
+      for (const pending of pendingChainWakeups(db, chain.chain.id)) {
+        void manager.cancelWakeup(pending.conversation_id, pending.id).catch(() => {});
+      }
+      if (chain.newlyStopped) {
+        const link = currentJamesLink();
+        if (link) void sendPendingEscalations(db, (input) => link.systemNotice(input), (m) => console.warn(m)).catch(() => {});
+      }
+      res.status(409).json({ ok: false, error: CHAIN_STOPPED_ERROR, code: 'wake_chain_stopped', chain: chainView(chain.chain) });
+      return;
+    }
     void manager
-      .scheduleWakeup(req.agentExecutionConversationId ?? row.id, req.user!.id, body.data.key, body.data.reason, scheduledFor.toISOString())
+      .scheduleWakeup(executionId, req.user!.id, body.data.key, body.data.reason, scheduledFor.toISOString())
       .then((result) => {
         if (!result.ok) {
           const status = result.error === 'invalid_time' ? 400 : result.error === 'conversation_archived' ? 409 : 404;
           res.status(status).json(result);
           return;
         }
-        res.status(201).json(result);
+        if (result.wakeup?.id) attachWakeToChain(db, chain.chain.id, result.wakeup.id);
+        const view = chainView(chain.chain);
+        res.status(201).json({ ...result, chain: { ...view, changed: chain.changed, why: chain.why } });
       })
       .catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
+  });
+
+  // This chat's wake-up chains: active ones (closest to the limit first) and recently stopped ones.
+  router.get('/conversations/:id/wake-chains', (req, res) => {
+    const row = conversationFor(req, res, true);
+    if (!row) return;
+    if (req.agentConversationId && req.agentConversationId !== row.id) {
+      res.status(403).json({ ok: false, error: 'Wake-up chains can only be read by the current agent chat.' });
+      return;
+    }
+    const ids = [...new Set([row.id, req.agentExecutionConversationId ?? row.id])];
+    res.json({ ok: true, limit: UNCHANGED_LIMIT, chains: ids.flatMap((id) => listChatChains(db, id)) });
+  });
+
+  // Admin, read-only: stopped wake-up chains across every bot.
+  router.get('/admin/wake-chains', (req, res) => {
+    if (req.agentConversationId || !req.user || req.user.role === 'member') {
+      res.status(403).json({ ok: false, error: 'Owners and admins only.' });
+      return;
+    }
+    const limit = Number(req.query.limit ?? 100);
+    res.json({ ok: true, limit: UNCHANGED_LIMIT, stopped: listStoppedChains(db, Number.isFinite(limit) ? limit : 100) });
   });
 
   router.get('/conversations/:id/wakeups', (req, res) => {

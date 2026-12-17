@@ -31,6 +31,8 @@ export interface MessageOrigin {
   priority?: 'urgent';
   /** Scheduling marker: a human's note on a task, which runs ahead of the bot's other work. */
   humanTaskNote?: true;
+  /** The wake-up a wake turn delivers, so wake-up chains can tell which run is live. */
+  wakeupId?: string;
   /** Viewer-authorized source metadata. Never persist this presentation view. */
   sourceChat?: {
     id: string;

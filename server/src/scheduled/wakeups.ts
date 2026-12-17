@@ -2,6 +2,7 @@ import { wakeTarget } from '../coordination/botLane.js';
 import { browserCapacityWakeAllowed } from '../veneerBrowser/capacityWait.js';
 import { botWakeAllowed, botWakeDelivered, botWakeCancelled } from '../bots/delivery.js';
 import { HUMAN_TASK_START_WAKE_SQL } from '../tasks/service.js';
+import { deadChatDetail, stopChainForDeadTarget } from './wakeChains.js';
 import crypto from 'node:crypto';
 import type { EventEmitter } from 'node:events';
 import type Database from 'better-sqlite3';
@@ -74,6 +75,7 @@ export function createConversationWakeupScheduler({
   now = () => new Date(),
   canDispatch = () => true,
   governor,
+  chatStatusFailed = () => false,
   log = console,
 }: {
   db: Database.Database;
@@ -85,6 +87,8 @@ export function createConversationWakeupScheduler({
   canDispatch?: (row: ConversationWakeupRow) => boolean;
   /** Token governor: may hold, skip, space out or coalesce a due background wake. Manual fire bypasses it. */
   governor?: { gate(row: ConversationWakeupRow, conv: ConversationRow): GateDecision };
+  /** Whether a chat's last turn failed (runner memory); the DB failed-turn row is checked too. */
+  chatStatusFailed?: (conversationId: string) => boolean;
   log?: Pick<Console, 'info' | 'warn' | 'error'>;
 }): ConversationWakeupScheduler {
   let timer: NodeJS.Timeout | null = null;
@@ -223,6 +227,18 @@ export function createConversationWakeupScheduler({
     try {
       // Bot traffic for a registered bot (routines, huddles, re-checks, handoffs) runs in its bot lane.
       const target = wakeTarget(db, conv, row.id, row.wake_key);
+      // A wake-up chain never keeps polling a failed or usage-limited chat: stop it and escalate once.
+      const chainId = (row as ConversationWakeupRow & { chain_id?: string | null }).chain_id;
+      if (chainId) {
+        const dead = deadChatDetail(db, target.id, chatStatusFailed(target.id));
+        if (dead) {
+          stopChainForDeadTarget(db, row, { id: target.id, title: target.title ?? null }, dead, now());
+          botWakeCancelled(db, row);
+          log.warn(`[wakeup] chain ${chainId} stopped: ${row.id} target=${target.id} is ${dead}`);
+          emitPending(row.conversation_id);
+          return false;
+        }
+      }
       const posted = manager.deliverWakeup(target, wakeupPrompt(row), row.id, row.actor_user_id);
       db.transaction(() => {
         db.prepare(

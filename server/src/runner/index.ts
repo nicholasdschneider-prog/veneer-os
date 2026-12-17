@@ -170,6 +170,7 @@ const wakeGovernor = createWakeGovernor({
   composioApiKey: () => effectiveApiKey('composio', secrets, config, doppler).value,
 });
 const wakeups = createConversationWakeupScheduler({ db, manager, bus: manager.bus, tickMs: 2_000, governor: wakeGovernor,
+  chatStatusFailed: id => manager.statusOf(id) === 'failed',
   // A dependency reply must still reach its parent at capacity. Ordinary
   // periodic wakes wait, even for busy chats, so they cannot keep every old
   // worker perpetually queued and prevent the machine from draining. A human
