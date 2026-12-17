@@ -75,9 +75,15 @@ export function BotConversationRail({
   const pendingQuestions = bots.reduce((sum, bot) => sum + bot.questions, 0);
   useEffect(() => {
     let active = true;
-    const refresh = () =>
+    // One roster read at a time: the full decision list took tens of seconds
+    // to build and stacked up behind this 5 s poll, starving every other read.
+    let inFlight: AbortController | null = null;
+    const refresh = () => {
+      if (inFlight) return;
+      const controller = new AbortController();
+      inFlight = controller;
       void botsApi
-        .list("all", business)
+        .roster(controller.signal, business)
         .then((result) => {
           if (active) {
             setBots(result.bots);
@@ -86,8 +92,12 @@ export function BotConversationRail({
           }
         })
         .catch(() => {
-          if (active) setError("Could not refresh bots");
+          if (active && !controller.signal.aborted) setError("Could not refresh bots");
+        })
+        .finally(() => {
+          if (inFlight === controller) inFlight = null;
         });
+    };
     refresh();
     window.addEventListener(BOT_PREFERENCES_CHANGED, refresh);
     const timer = setInterval(() => {
@@ -97,6 +107,7 @@ export function BotConversationRail({
       active = false;
       clearInterval(timer);
       window.removeEventListener(BOT_PREFERENCES_CHANGED, refresh);
+      inFlight?.abort();
     };
   }, [business]);
   const entries = mergeBotGroups(bots, botGroups, query);

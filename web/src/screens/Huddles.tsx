@@ -586,7 +586,7 @@ export function Huddles({ huddleId, onNavigate }: { huddleId?: string; onNavigat
           }
         })
         .catch((e: Error) => active && setError(e.message));
-      void botsApi.list('all', business).then((r) => active && setTeams(r.teams ?? [])).catch(() => {});
+      void botsApi.roster(undefined, business).then((r) => active && setTeams(r.teams ?? [])).catch(() => {});
     };
     refresh();
     const timer = setInterval(whenVisible(refresh), 5000);

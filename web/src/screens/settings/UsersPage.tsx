@@ -71,7 +71,7 @@ export function UsersPage() {
   const openAccess = async (user: AdminUser) => {
     setActionError(null);
     try {
-      const list = await botsApi.list('all');
+      const list = await botsApi.roster();
       setBots(list.bots.filter(b => b.business_team_id && !b.archived));
       setChosen(user.employeeWorkspace ? (user.allowedBotIds ?? []) : list.bots.filter(b => b.membership?.subteam === 'Customer Service').map(b => b.conversation_id));
       setAccessUser(user);
