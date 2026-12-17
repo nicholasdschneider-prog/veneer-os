@@ -30,6 +30,7 @@ const mutation = z.object({
 export function createBotsRouter(ctx: AppContext, deps: { evidenceFetchers?: EvidenceFetchers; mergeIO?: MergeIO } = {}) {
   const evidenceFetchers = deps.evidenceFetchers ?? composioGmailFetchers();
   const router = express.Router();
+  const inFlightLists = new Map<string, ReturnType<ReturnType<typeof createBotService>['listCooperative']>>();
   router.post('/outbound-calls', (req,res)=> {
     void requestOutboundCall(ctx,req.user!,req.agentConversationId,req.body).then(result=>res.json(result)).catch(()=>res.status(409).json({error:'Call request refused. Check original Archer scope, owner phone policy, calling hours and prior reservations; do not retry an unknown call.'}));
   });
@@ -127,8 +128,21 @@ export function createBotsRouter(ctx: AppContext, deps: { evidenceFetchers?: Evi
       // The bot dock only needs the roster, whose badges read waiting and blocked
       // questions alone: skip building views of every past decision.
       const roster = req.query.view === 'roster' && !conversation;
-      const allDecisions = await sharedWebOperationMetrics().measureAsync('bots_list', () => s.listCooperative(a, roster ? ['needs_input', 'blocked'] : undefined, conversation ?? undefined));
-      const decisions = roster ? [] : s.filterList(a, allDecisions, String(req.query.filter ?? 'all')).filter(d => inTeam(d.conversation_id));
+      // Concurrent identical full lists for one person (several tabs, or a poll
+      // that outlived its interval) share one build instead of stacking up.
+      const listKey = `${a.user.id}:${a.conversationId ?? ''}:${conversation ?? ''}`;
+      const fullList = () => {
+        const existing = inFlightLists.get(listKey);
+        if (existing) return existing;
+        const started = s.listCooperative(a, undefined, conversation ?? undefined).finally(() => inFlightLists.delete(listKey));
+        inFlightLists.set(listKey, started);
+        return started;
+      };
+      const full = roster ? [] : await sharedWebOperationMetrics().measureAsync('bots_list', fullList);
+      const allDecisions: { conversation_id: string; state: string; parked: unknown; proposal: { blocks_scope?: string } }[] = roster
+        ? sharedWebOperationMetrics().measure('bots_roster', () => s.rosterRows(a))
+        : full;
+      const decisions = roster ? [] : s.filterList(a, full, String(req.query.filter ?? 'all')).filter(d => inTeam(d.conversation_id));
       if (conversation) {
         res.json({ bots: [], decisions, approvers: [], teams: teams.list(a) });
         return;

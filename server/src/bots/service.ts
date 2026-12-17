@@ -819,21 +819,38 @@ export function createBotService(source: Database.Database) {
           if (cursor) { clauses.push('(created_at<? OR (created_at=? AND id>?))'); args.push(cursor.created_at,cursor.created_at,cursor.id); }
           const rows = db.prepare(`SELECT * FROM bot_decisions ${clauses.length ? 'WHERE '+clauses.join(' AND ') : ''} ORDER BY created_at DESC,id LIMIT 16`).all(...args) as Decision[];
           if (!rows.length) break;
-          for (const row of rows) {
-            listScope(() => admitRows(actor,[row],'all',d => results.push(view(actor,d))));
-            await new Promise<void>(resolve => setImmediate(resolve));
-          }
+          // One read scope per page: identical access/evidence reads are shared
+          // across its rows, and the loop still yields between pages.
+          listScope(() => admitRows(actor,rows,'all',d => results.push(view(actor,d))));
+          await new Promise<void>(resolve => setImmediate(resolve));
           cursor = rows[rows.length-1];
         }
       }
       // Recheck all authorization after yields; never return revoked evidence.
       const allowed: ReturnType<typeof view>[] = [];
-      for (const result of results) {
-        try { const current=read(actor,result.id); allowed.push(view(actor,current)); }
-        catch (error) { if (!(error instanceof BotError && error.status===404)) throw error; }
+      for (let i = 0; i < results.length; i += 16) {
+        listScope(() => {
+          for (const result of results.slice(i, i + 16)) {
+            try { const current=read(actor,result.id); allowed.push(view(actor,current)); }
+            catch (error) { if (!(error instanceof BotError && error.status===404)) throw error; }
+          }
+        });
         await new Promise<void>(resolve => setImmediate(resolve));
       }
       return allowed;
+    },
+    /** Roster badges only: the same access and evidence admission as a list,
+     * but no card views. Returns just the fields the bot rows read. */
+    rosterRows(actor: Actor) {
+      return listScope(() => {
+        const rows = db.prepare("SELECT * FROM bot_decisions WHERE state IN ('needs_input','blocked') ORDER BY created_at DESC,id").all() as Decision[];
+        return admitRows(actor, rows).map(d => ({
+          conversation_id: d.conversation_id,
+          state: d.state,
+          parked: d.parked_json ? JSON.parse(d.parked_json) as unknown : null,
+          proposal: { blocks_scope: (JSON.parse(d.proposal_json) as { blocks_scope?: string }).blocks_scope },
+        }));
+      });
     },
     list(actor: Actor, filter = 'all', conversationId?: string) {
       return listScope(() => {
