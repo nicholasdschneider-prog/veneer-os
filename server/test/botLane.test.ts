@@ -587,6 +587,84 @@ describe('human priority and lane parity', () => {
     await tick();
   });
 
+  // Build #1306: an owner chat with queued work yielded to its aged lane, and the lane waited for the
+  // owner's queue, so neither ever started (chat 72f4fe16 froze for 15 hours).
+  describe('owner and coordination lane never wait on each other', () => {
+    const fromAnna = { kind: 'agent' as const, from: 'Anna', to: 'Clara', sourceConversationId: 'anna' };
+    const ageLane = (laneId: string, minutes: number) =>
+      db.prepare(`UPDATE queued_messages SET created_at=datetime('now','-${minutes} minutes') WHERE conversation_id=?`).run(laneId);
+
+    it('runs the owner\'s queued message, then drains the aged lane message', async () => {
+      const { turns, adapter } = fakeProvider();
+      const { manager } = managerWith(adapter);
+      registered('clara', false);
+      const { lane } = ensureCoordination(db, row('anna'), row('clara'));
+      const laneRow = row(lane.conversation_id);
+      expect(manager.postMessage(row('clara'), 'Long build').disposition).toBe('running');
+      await tick();
+      expect(manager.queueMessage(laneRow, 'Hold sign-off', 1, fromAnna, 'k-hold').disposition).toBe('queued');
+      ageLane(laneRow.id, 60);
+      turns[0]!.finish();
+      await tick();
+      // The finished owner turn handed the slot to the lane, which is fine; now the owner gets new work.
+      expect(turns).toHaveLength(2);
+      expect(turns[1]!.spec.nativeSessionId).toBe(laneRow.native_session_id);
+      turns[1]!.finish();
+      await tick();
+      expect(manager.queueSnapshot(laneRow.id).messages).toHaveLength(0);
+      // Again, but the owner's next item is queued before the family kick runs.
+      expect(manager.postMessage(row('clara'), 'Second build').disposition).toBe('running');
+      await tick();
+      manager.queueMessage(laneRow, 'Hold again', 1, fromAnna, 'k-hold-2');
+      ageLane(laneRow.id, 60);
+      turns[2]!.finish();
+      expect(manager.postMessage(row('clara'), 'we stuck?').disposition).not.toBe('duplicate');
+      await tick();
+      expect(turns).toHaveLength(4);
+      expect(turns[3]!.spec.nativeSessionId).toBe(row('clara').native_session_id);
+      turns[3]!.finish();
+      await tick();
+      expect(turns).toHaveLength(5);
+      expect(turns[4]!.spec.nativeSessionId).toBe(laneRow.native_session_id);
+      expect(manager.queueSnapshot(laneRow.id).messages).toHaveLength(0);
+      turns[4]!.finish();
+      await tick();
+    });
+
+    it('starts a build retry queued right after a timed-out turn, then the aged lane message', async () => {
+      const { turns, adapter } = fakeProvider();
+      const { manager } = managerWith(adapter);
+      registered('clara', false);
+      const { lane } = ensureCoordination(db, row('anna'), row('clara'));
+      const laneRow = row(lane.conversation_id);
+      manager.postMessage(row('clara'), 'Build #1300');
+      await tick();
+      manager.queueMessage(laneRow, 'Astra eval', 1, fromAnna, 'k-eval');
+      ageLane(laneRow.id, 6 * 60);
+      const job = Number(db.prepare("INSERT INTO build_queue(user_id,conversation_id,title,brief,status,dispatch_id) VALUES(1,'clara','Build','Brief','running','dispatch-retry')").run().lastInsertRowid);
+      db.prepare("INSERT INTO build_dispatches(id,job_id,conversation_id) VALUES('dispatch-retry',?,'clara')").run(job);
+      // The turn ends and the build queue requeues its retry in the same tick, before any family kick.
+      turns[0]!.finish();
+      manager.dispatchBuild(row('clara'), 'Retry build #1300', 1, {
+        kind: 'build_queue', from: 'Build queue', to: 'assistant', buildDispatchId: 'dispatch-retry',
+      } as never);
+      await tick();
+      expect(turns.length).toBeGreaterThanOrEqual(2);
+      const ran = new Set(turns.map((t) => t.spec.nativeSessionId));
+      // Whichever started first, the other drains as soon as it finishes.
+      turns[1]!.finish();
+      await tick();
+      expect(turns).toHaveLength(3);
+      for (const t of turns) ran.add(t.spec.nativeSessionId);
+      expect(ran).toContain(row('clara').native_session_id);
+      expect(ran).toContain(laneRow.native_session_id);
+      expect(manager.queueSnapshot('clara').messages).toHaveLength(0);
+      expect(manager.queueSnapshot(laneRow.id).messages).toHaveLength(0);
+      for (const t of turns) t.finish();
+      await tick();
+    });
+  });
+
   it('gives the human chat surfaced lines as reference context once, and shows them in its history', async () => {
     const { turns, adapter } = fakeProvider();
     const { manager } = managerWith(adapter);

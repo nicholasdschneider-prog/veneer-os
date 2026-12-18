@@ -1787,9 +1787,13 @@ export function createConversationManager({
       // bot lane) restarts before an idle sibling is kicked, a coordination lane holding another bot's messages
       // starves, or a steady stream of aged coordination messages starves the bot lane's wake-ups forever.
       // Only sessions with something queued are inspected: a bot can own thousands of idle lanes.
+      // A family owner with queued work never yields to its own lanes: a lane waits for the owner's queue
+      // to drain (below), so handing it the slot would leave both waiting forever (build #1306). Task
+      // lanes are already excluded, so this only skips hand-offs that could never start.
+      const ownerWithWork = !lane && entry.queue.length > 0;
       let starved: string | undefined;
       let oldest = aged && own ? own.waited : -1;
-      for (const id of family) {
+      for (const id of ownerWithWork ? [] : family) {
         if (id === conv.id || id === lane?.owner_id) continue;
         const e = entryFor(id);
         if (!e.queue.length || e.turn || e.maintenance) continue;
