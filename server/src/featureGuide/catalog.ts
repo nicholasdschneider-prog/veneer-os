@@ -80,6 +80,21 @@ export const BOT_FEATURES: BotFeature[] = [
     agent: 'Only a turn Nick started (or James on his behalf) can call enqueue_build, hand new work to Platform Dev, or send new work to Boris. When Nick approves a build that another chat owns or should do, send it there in that same turn with build_approval_note on send_message or handoff, quoting what he approved; never ask him to repeat the approval in the other chat. A chat that receives a [Build pass \u2026] line queues the build once with enqueue_build build_pass, or forwards the pass with build_pass on send_message or handoff to the chat that will build it. When Nick approves your decision card, the answer wake carries its own [Build pass \u2026] line: if the approved work is a build or code repair, queue exactly that with enqueue_build build_pass; a typed custom answer covers only what it says. Other wake-ups and bot messages cannot create a pass. Otherwise work around the blocker with existing tools or update your own skill; if truly stuck, raise_decision with one sentence: what you tried, what stopped you, and the simplest non-code option. Do not re-raise after a no.',
   },
   {
+    id: 'standing-build-pass', title: 'Let one scheduled lane queue builds without a tap', category: 'Automation', updated: '2026-12-18',
+    announcement: 'Nick can now give one scheduled bot lane a standing build pass: within a fixed project, brief folder, code folder and daily and weekly cap, its scheduled runs queue builds with no tap. The first is the MP Health HealthOps assistant-gap lane (2 builds a day, 5 a week). Nick can revoke it from any of his chats in one line.',
+    audience: 'Nick, and the MP Health team that reads the HealthOps digest',
+    summary: 'A standing, scoped, revocable build approval for one automated lane, so routine gap fixes ship without waiting on a tap, with every use recorded.',
+    steps: [
+      'Nick approves a lane once; the pass names the project, the folder its briefs live in, the code folder builds may change, and the daily and weekly cap.',
+      'The lane\u2019s scheduled run writes a complete brief file and queues it; the queued build shows [Standing pass] in its title and follows fixed conditions: staging first, then production through the normal deploy, then an on-screen check.',
+      'Ask any bot to list standing build passes to see recent uses; the lane lists them in its digest to Nick.',
+      'To stop it, tell any of your chats: revoke the HealthOps standing build pass.',
+    ],
+    example: 'Revoke the HealthOps standing build pass.',
+    limits: 'Only Nick, in his own turn, can grant or revoke a pass. A pass works only for scheduled runs of one scheduled task in its project (the first task that uses it is locked in), only for .md brief files inside its brief folder, one build per brief file, and only within its caps. Briefs that drop or truncate tables or columns are refused. Auth or permission changes, billing, secrets and environment settings still go to Nick. Everyone else still needs Nick\u2019s own turn or a one-time build pass.',
+    agent: 'A scheduled lane holding a standing build pass queues each finished brief with enqueue_build: title, a one-line brief note, standing_pass (the pass id) and brief_path (the project-relative .md file inside the pass\u2019s brief folder). The file becomes the queued brief. A refusal (cap reached, revoked, out of scope, already queued) is final for that run: leave the brief and do not ask Nick for a tap unless the refusal says the work needs him. List passes and recent uses with standing_build_pass action list and include them in the digest to Nick. When Nick says to revoke a standing pass, call standing_build_pass action revoke with its id at once. grant and revoke work only in a turn Nick started. Guide: /#/bot-guide?feature=standing-build-pass.',
+  },
+  {
     id: 'qbo-caller-boundary', title: 'Use the existing QuickBooks helper', category: 'Daily work', updated: '2026-10-14',
     announcement: 'The staged native QBO caller boundary has been retired. Anna and Clara use the existing shared QuickBooks helper and connection.',
     audience: 'Anna, Clara and their accounting team',

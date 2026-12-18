@@ -311,7 +311,7 @@ const TOOLS: ToolDef[] = [
   {
     name: 'enqueue_build',
     description:
-      'Put shared software source or technical repair work into this workspace\'s durable build queue. Only a turn Nick started (or James on his behalf) can queue a build, or a chat holding the build pass he sent with a handoff or message (pass its id as build_pass; it works once, for 24 hours); from any other turn it is refused, so first look for a skill, config or manual fix, and if truly stuck raise_decision in one sentence. Project workspaces have independent queues; only an unfiled Platform Dev chat uses the Veneer Pro source queue. Call this early before changing shared software source, executable automation, dependencies, schemas, or deployment configuration unless the user explicitly says to start immediately, skip the line, or not use the queue. Do not use it for routine authorized bot training text, procedural documentation, task records, or isolated artifacts; coordinate overlapping file edits with their current owner and preserve current content. Training is not business approval. Mixed requests queue only the software portion. Do not use it for a standalone Veneer page or Mini App because those are isolated published deliverables; if the same request also changes shared software, queue that source work. Unfiled non-Platform-Dev chats cannot queue. Do not use it for purely read-only work. After enqueueing, do not change or validate the queued source work in the current turn; prepare that work read-only. Independent authorized business work may continue without a build slot. The queue itself starts a new turn in this chat when the slot is active, so never call `schedule_wakeup`, `schedule_task`, or any other timer to wait for your own build slot.',
+      'Put shared software source or technical repair work into this workspace\'s durable build queue. Only a turn Nick started (or James on his behalf) can queue a build, or a chat holding the build pass he sent with a handoff or message (pass its id as build_pass; it works once, for 24 hours), or a scheduled lane Nick granted a standing build pass (pass standing_pass and brief_path); from any other turn it is refused, so first look for a skill, config or manual fix, and if truly stuck raise_decision in one sentence. Project workspaces have independent queues; only an unfiled Platform Dev chat uses the Veneer Pro source queue. Call this early before changing shared software source, executable automation, dependencies, schemas, or deployment configuration unless the user explicitly says to start immediately, skip the line, or not use the queue. Do not use it for routine authorized bot training text, procedural documentation, task records, or isolated artifacts; coordinate overlapping file edits with their current owner and preserve current content. Training is not business approval. Mixed requests queue only the software portion. Do not use it for a standalone Veneer page or Mini App because those are isolated published deliverables; if the same request also changes shared software, queue that source work. Unfiled non-Platform-Dev chats cannot queue. Do not use it for purely read-only work. After enqueueing, do not change or validate the queued source work in the current turn; prepare that work read-only. Independent authorized business work may continue without a build slot. The queue itself starts a new turn in this chat when the slot is active, so never call `schedule_wakeup`, `schedule_task`, or any other timer to wait for your own build slot.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -324,8 +324,36 @@ const TOOLS: ToolDef[] = [
           type: 'string',
           description: 'The id from a [Build pass …] line Nick\'s approval sent to this chat. Needed only when this turn was not started by Nick.',
         },
+        standing_pass: {
+          type: 'string',
+          description: 'Only for a scheduled lane Nick granted a standing build pass: the pass id (see standing_build_pass list). Requires brief_path.',
+        },
+        brief_path: {
+          type: 'string',
+          description: 'With standing_pass: the project-relative path of the brief .md file this build implements, inside the pass\'s brief folder. The file becomes the queued brief; put only a short note in brief.',
+        },
       },
       required: ['title', 'brief'],
+    },
+  },
+  {
+    name: 'standing_build_pass',
+    description:
+      'List, grant or revoke a standing build pass: Nick\'s lasting, scoped yes that lets one scheduled lane queue builds from brief files in one project folder, within a daily and weekly cap, with no tap. list works anywhere and shows recent uses. grant and revoke work only in a turn Nick started; when Nick says to stop or revoke a standing pass, call revoke at once.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'grant', 'revoke'] },
+        id: { type: 'string', description: 'revoke: the pass id.' },
+        note: { type: 'string', description: 'grant: quote what Nick approved. revoke: optional reason.' },
+        project_id: { type: 'string', description: 'grant: the project id. list: optional filter.' },
+        label: { type: 'string', description: 'grant: short name of the lane.' },
+        brief_dir: { type: 'string', description: 'grant: project-relative folder holding the lane\'s briefs.' },
+        repo_dir: { type: 'string', description: 'grant: project-relative folder the builds may change.' },
+        daily_cap: { type: 'number', description: 'grant: builds per rolling day (1-10).' },
+        weekly_cap: { type: 'number', description: 'grant: builds per rolling 7 days (up to 30).' },
+      },
+      required: ['action'],
     },
   },
   {
@@ -1276,6 +1304,8 @@ async function callTool(
           title: String(args.title ?? ''),
           brief: String(args.brief ?? ''),
           ...(args.build_pass ? { buildPass: String(args.build_pass) } : {}),
+          ...(args.standing_pass ? { standingPass: String(args.standing_pass) } : {}),
+          ...(args.brief_path ? { briefPath: String(args.brief_path) } : {}),
         }),
       })) as {
         job: Record<string, unknown>;
@@ -1306,6 +1336,39 @@ async function callTool(
           },
         ],
       };
+    }
+    if (name === 'standing_build_pass') {
+      const action = String(args.action ?? '');
+      if (action === 'list') {
+        const q = args.project_id ? `?projectId=${encodeURIComponent(String(args.project_id))}` : '';
+        const { passes } = (await callApi(`/api/build-queue/standing-passes${q}`)) as { passes: Array<Record<string, unknown> & { usesLast7Days: Array<Record<string, unknown>> }> };
+        if (!passes.length) return { content: [{ type: 'text', text: 'No active standing build passes.' }] };
+        const lines = passes.map((p) => {
+          const uses = p.usesLast7Days.map((u) => `    ${String(u.created_at)} UTC ${u.job_id ? `build #${String(u.job_id)}` : '(queuing)'} ${String(u.brief_path)}`).join('\n');
+          return `${String(p.id)}: ${String(p.label)} (project ${String(p.project_id)}). Briefs ${String(p.brief_dir)}/*.md, changes ${String(p.repo_dir)}; ` +
+            `${String(p.usedToday)}/${String(p.daily_cap)} today, ${String(p.usedThisWeek)}/${String(p.weekly_cap)} this week; ` +
+            `${p.scheduled_task_id ? `bound to scheduled task ${String(p.scheduled_task_id)}` : 'binds to the first scheduled task that uses it'}. Granted ${String(p.granted_at)} UTC.` +
+            (uses ? `\n  Uses in the last 7 days:\n${uses}` : '');
+        });
+        return { content: [{ type: 'text', text: `Standing build passes:\n${lines.join('\n')}` }] };
+      }
+      if (action === 'revoke') {
+        const id = String(args.id ?? '').trim();
+        if (!id) return { content: [{ type: 'text', text: 'revoke needs the pass id (see action list).' }], isError: true };
+        const { pass } = (await callApi(`/api/build-queue/standing-passes/${encodeURIComponent(id)}/revoke`, { method: 'POST', body: JSON.stringify(args.note ? { note: String(args.note) } : {}) })) as { pass: Record<string, unknown> };
+        return { content: [{ type: 'text', text: `Revoked standing build pass ${String(pass.id)} (${String(pass.label)}) at ${String(pass.revoked_at)} UTC. Its lane can no longer queue builds.` }] };
+      }
+      if (action === 'grant') {
+        const { pass } = (await callApi('/api/build-queue/standing-passes', {
+          method: 'POST',
+          body: JSON.stringify({
+            projectId: String(args.project_id ?? ''), label: String(args.label ?? ''), briefDir: String(args.brief_dir ?? ''),
+            repoDir: String(args.repo_dir ?? ''), dailyCap: Number(args.daily_cap), weeklyCap: Number(args.weekly_cap), note: String(args.note ?? ''),
+          }),
+        })) as { pass: Record<string, unknown> };
+        return { content: [{ type: 'text', text: `Granted standing build pass ${String(pass.id)} (${String(pass.label)}). The lane queues with enqueue_build standing_pass "${String(pass.id)}" and brief_path.` }] };
+      }
+      return { content: [{ type: 'text', text: 'standing_build_pass action must be list, grant or revoke.' }], isError: true };
     }
     if (name === 'list_build_queue') {
       const { jobs, diskFloor } = (await callApi('/api/build-queue')) as { jobs: Record<string, unknown>[]; diskFloor?: { line?: string } | null };

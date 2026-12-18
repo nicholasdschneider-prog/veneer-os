@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AddressInfo } from 'node:net';
@@ -15,6 +17,7 @@ const MIGRATIONS = path.join(path.dirname(fileURLToPath(import.meta.url)), '../s
 let db: Database.Database;
 let server: Server;
 let base: string;
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bq-routes-'));
 const moves: unknown[] = [];
 
 beforeAll(async () => {
@@ -117,6 +120,7 @@ beforeAll(async () => {
     '/api/build-queue',
     createBuildQueueRouter({
       db,
+      config: { dataDir },
       manager: { enqueueBuild, listBuildQueue, resolveBuild, statusOf, moveBuild, buildQueueHistory },
     } as unknown as AppContext),
   );
@@ -127,6 +131,7 @@ beforeAll(async () => {
 });
 
 afterAll(() => {
+  fs.rmSync(dataDir, { recursive: true, force: true });
   server.close();
   db.close();
 });
@@ -248,6 +253,45 @@ describe('build queue routes', () => {
     expect(db.prepare("SELECT used_at IS NOT NULL AS used, used_by_job_id FROM build_passes WHERE id = 'pass-1'").get()).toEqual({ used: 1, used_by_job_id: 10 });
     expect((await post('pass-1')).status).toBe(403);
     expect((await post()).status).toBe(403);
+  });
+
+  it('lets a scheduled lane queue a brief file under a standing pass, once, with fixed conditions', async () => {
+    const assistant = db.prepare("SELECT id FROM assistants WHERE slug = 'assistant'").get() as { id: number };
+    db.prepare(
+      `INSERT INTO conversations (id, assistant_id, user_id, project_id, title, provider, native_session_id, channel)
+       VALUES ('lane-run', ?, 1, 'project-1', 'Lane run', 'claude', 'native-lane', 'automation')`,
+    ).run(assistant.id);
+    db.prepare("INSERT INTO scheduled_tasks (id, user_id, assistant_id, project_id, name, prompt, schedule_json, timezone, provider) VALUES ('lane', 1, ?, 'project-1', 'Lane', 'p', '{}', 'UTC', 'claude')").run(assistant.id);
+    db.prepare("INSERT INTO scheduled_task_runs (id, scheduled_task_id, conversation_id, scheduled_for, trigger, status) VALUES ('lane-r1', 'lane', 'lane-run', datetime('now'), 'scheduled', 'running')").run();
+    const dir = path.join(dataDir, 'workspaces/projects/alpha/gaps');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'g1.md'), '# Gap g1\nFix it.\n');
+    db.prepare(
+      `INSERT INTO standing_build_passes (id, project_id, label, brief_dir, repo_dir, scope_note, daily_cap, weekly_cap, approver_user_id, granted_via)
+       VALUES ('sp', 'project-1', 'Gap lane', 'gaps', 'app', 'zero taps', 2, 5, 1, 'test')`,
+    ).run();
+    const post = (extra: Record<string, string>) => fetch(`${base}/api/build-queue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-agent': 'lane-run' },
+      body: JSON.stringify({ sourceConversationId: 'lane-run', title: 'Gap g1', brief: 'From the nightly lane.', ...extra }),
+    });
+    expect((await post({ standingPass: 'sp' })).status).toBe(400);
+    const res = await post({ standingPass: 'sp', briefPath: 'gaps/g1.md' });
+    expect(res.status).toBe(201);
+    const { job } = (await res.json()) as { job: { title: string; brief: string } };
+    expect(job.title).toBe('[Standing pass] Gap g1');
+    expect(job.brief).toContain('# Gap g1');
+    expect(job.brief).toContain('Change only files under app');
+    expect(job.brief).toContain('Approved by Owner with standing build pass sp');
+    expect(db.prepare("SELECT job_id FROM standing_build_pass_uses WHERE pass_id = 'sp'").get()).toEqual({ job_id: 10 });
+    const again = await post({ standingPass: 'sp', briefPath: 'gaps/g1.md' });
+    expect(again.status).toBe(403);
+    expect(((await again.json()) as { error: string }).error).toContain('already queued as build #10');
+    const list = await (await fetch(`${base}/api/build-queue/standing-passes`)).json() as { passes: Array<{ id: string; usedToday: number }> };
+    expect(list.passes.find((p) => p.id === 'sp')?.usedToday).toBe(1);
+    db.prepare("DELETE FROM settings WHERE key = 'build_approver_user_ids'").run();
+    expect((await fetch(`${base}/api/build-queue/standing-passes/sp/revoke`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-user': '2' }, body: '{}' })).status).toBe(403);
+    expect((await fetch(`${base}/api/build-queue/standing-passes/sp/revoke`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })).status).toBe(200);
   });
 
   it('reactivates an archived source chat before enqueueing it', async () => {

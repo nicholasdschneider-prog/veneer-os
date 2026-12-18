@@ -46,12 +46,12 @@ export function isTechnicalConversation(db: Database.Database, conversationId: s
   return !!row.name && technical.some((n) => n.toLowerCase() === row.name!.toLowerCase());
 }
 
-interface ApprovingTurn { actorUserId: number; startedAt: string }
+export interface ApprovingTurn { actorUserId: number; startedAt: string }
 
 /** The live turn in this chat when an approver started it themselves (their
  * own message, or their reply on a result). Wake-ups, bot messages, routines,
  * spare runs, automation chats and queued build turns never qualify. */
-function approvingTurn(db: Database.Database, executionConversationId: string | undefined): ApprovingTurn | null {
+export function approvingTurn(db: Database.Database, executionConversationId: string | undefined): ApprovingTurn | null {
   if (!executionConversationId) return null;
   const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(executionConversationId) as ConversationRow | undefined;
   if (!conv || conv.channel === 'automation') return null;

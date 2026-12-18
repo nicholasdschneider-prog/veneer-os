@@ -8,6 +8,10 @@ import type { ConversationRow } from '../db/db.js';
 import type { MoveBuildActor } from '../buildQueue/coordinator.js';
 import { approverName, BUILD_REFUSAL, claimBuildPass, requestMayStartBuild, settleBuildPass, type BuildPassRow } from '../buildQueue/buildApproval.js';
 import { activeDiskFloor, diskFloorLine } from '../runner/diskFloorStatus.js';
+import {
+  claimStandingPass, grantStandingPass, listStandingPasses, revokeStandingPass, settleStandingPassUse,
+  standingPassConditions, StandingPassRefusal, type StandingClaim,
+} from '../buildQueue/standingPass.js';
 
 const EnqueueSchema = z.object({
   sourceConversationId: z.string().trim().min(1).max(100),
@@ -15,7 +19,20 @@ const EnqueueSchema = z.object({
   brief: z.string().trim().min(1).max(100_000),
   // A pass an approver sent with a handoff or message to this chat.
   buildPass: z.string().trim().min(1).max(100).optional(),
+  // A standing pass the owner granted to a scheduled lane, plus the brief file it covers.
+  standingPass: z.string().trim().min(1).max(100).optional(),
+  briefPath: z.string().trim().min(1).max(500).optional(),
 });
+const StandingGrantSchema = z.object({
+  projectId: z.string().trim().min(1).max(100),
+  label: z.string().trim().min(1).max(120),
+  briefDir: z.string().trim().min(1).max(500),
+  repoDir: z.string().trim().min(1).max(500),
+  dailyCap: z.number().int().min(1).max(10),
+  weeklyCap: z.number().int().min(1).max(30),
+  note: z.string().trim().min(1).max(2000),
+});
+const StandingRevokeSchema = z.object({ note: z.string().trim().max(500).optional() });
 const ResolveSchema = z.object({ action: z.enum(['retry', 'skip']) });
 const MoveTargetSchema = z.union([
   z.object({ position: z.number().int().min(1) }).strict(),
@@ -146,9 +163,22 @@ export function createBuildQueueRouter(ctx: AppContext): Router {
     // The chat's own approved turn needs no pass. Otherwise the chat must hold
     // an approver's pass, sent to it by the chat where the approval was given.
     let pass: BuildPassRow | undefined;
+    let standing: StandingClaim | undefined;
     if (!requestMayStartBuild(ctx.db, req)) {
-      if (req.agentConversationId === conv.id) pass = claimBuildPass(ctx.db, conv.id, body.data.buildPass ?? null);
-      if (!pass) {
+      if (req.agentConversationId === conv.id && body.data.standingPass) {
+        if (!body.data.briefPath) {
+          res.status(400).json({ ok: false, error: 'A standing build pass needs brief_path, the brief file it covers' });
+          return;
+        }
+        try {
+          standing = claimStandingPass(ctx.db, ctx.config.dataDir, conv, { passId: body.data.standingPass, briefPath: body.data.briefPath, title: body.data.title });
+        } catch (err) {
+          if (!(err instanceof StandingPassRefusal)) throw err;
+          res.status(403).json({ ok: false, error: err.message });
+          return;
+        }
+      } else if (req.agentConversationId === conv.id) pass = claimBuildPass(ctx.db, conv.id, body.data.buildPass ?? null);
+      if (!pass && !standing) {
         res.status(403).json({ ok: false, error: BUILD_REFUSAL });
         return;
       }
@@ -156,14 +186,19 @@ export function createBuildQueueRouter(ctx: AppContext): Router {
     // enqueue_build is fresh activity just like a prompt. Reactivate first so
     // the coordinator's active-conversation guard can reserve the workspace.
     const buildChat = conv;
+    const title = standing ? `[Standing pass] ${body.data.title}`.slice(0, 200) : body.data.title;
     const brief = pass
       ? `${body.data.brief}\n\nApproved by ${approverName(ctx.db, pass.approver_user_id)} with build pass ${pass.id} from chat ${pass.source_conversation_id} at ${pass.source_turn_at ?? pass.created_at} UTC: "${pass.scope_note}"`
-      : body.data.brief;
+      : standing
+        ? `Brief file ${standing.briefPath}:\n\n${standing.briefText}\n\nLane note: ${body.data.brief}\n\n${standingPassConditions(standing.pass)}\n\n` +
+          `Approved by ${approverName(ctx.db, standing.pass.approver_user_id)} with standing build pass ${standing.pass.id} (${standing.pass.granted_via}, granted ${standing.pass.granted_at} UTC): "${standing.pass.scope_note}"`
+        : body.data.brief;
     reactivateConversation(buildChat.id);
     void ctx.manager
-      .enqueueBuild(buildChat.id, body.data.title, brief, req.user!.id)
+      .enqueueBuild(buildChat.id, title, brief, req.user!.id)
       .then((result) => {
         if (pass) settleBuildPass(ctx.db, pass.id, result.ok && result.disposition !== 'existing' ? Number(result.job.id) : null);
+        if (standing) settleStandingPassUse(ctx.db, standing.use.id, result.ok && result.disposition !== 'existing' ? Number(result.job.id) : null);
         if (!result.ok) {
           res.status(result.error === 'not_queueable' ? 400 : 404).json({
             ok: false,
@@ -178,6 +213,7 @@ export function createBuildQueueRouter(ctx: AppContext): Router {
           JSON.stringify({
             jobId: result.job.id, conversationId: buildChat.id, disposition: result.disposition,
             ...(pass ? { buildPass: { id: pass.id, approverUserId: pass.approver_user_id, sourceConversationId: pass.source_conversation_id, sourceTurnAt: pass.source_turn_at } } : {}),
+            ...(standing ? { standingBuildPass: { id: standing.pass.id, approverUserId: standing.pass.approver_user_id, briefPath: standing.briefPath, useId: standing.use.id } } : {}),
           }),
         );
         res.status(result.disposition === 'enqueued' ? 201 : 200).json({
@@ -189,8 +225,41 @@ export function createBuildQueueRouter(ctx: AppContext): Router {
       })
       .catch((err: Error) => {
         if (pass) settleBuildPass(ctx.db, pass.id, null);
+        if (standing) settleStandingPassUse(ctx.db, standing.use.id, null);
         res.status(503).json({ ok: false, error: err.message });
       });
+  });
+
+  // Standing build passes: list (any member), grant and revoke (Nick only).
+  router.get('/standing-passes', (req, res) => {
+    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : undefined;
+    res.json({ ok: true, passes: listStandingPasses(ctx.db, { projectId, includeRevoked: req.query.includeRevoked === '1' }) });
+  });
+  router.post('/standing-passes', (req, res) => {
+    const body = StandingGrantSchema.safeParse(req.body);
+    if (!body.success) {
+      res.status(400).json({ ok: false, error: 'Invalid standing build pass' });
+      return;
+    }
+    try {
+      res.status(201).json({ ok: true, pass: grantStandingPass(ctx.db, req, body.data) });
+    } catch (err) {
+      if (!(err instanceof StandingPassRefusal)) throw err;
+      res.status(403).json({ ok: false, error: err.message });
+    }
+  });
+  router.post('/standing-passes/:id/revoke', (req, res) => {
+    const body = StandingRevokeSchema.safeParse(req.body ?? {});
+    if (!body.success) {
+      res.status(400).json({ ok: false, error: 'Invalid revoke request' });
+      return;
+    }
+    try {
+      res.json({ ok: true, pass: revokeStandingPass(ctx.db, req, req.params.id, body.data.note) });
+    } catch (err) {
+      if (!(err instanceof StandingPassRefusal)) throw err;
+      res.status(403).json({ ok: false, error: err.message });
+    }
   });
 
   router.post('/recover', (req,res)=>{
