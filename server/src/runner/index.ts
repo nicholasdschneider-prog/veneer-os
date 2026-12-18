@@ -110,7 +110,7 @@ const { manager, adapters, transcriptArchive, projectDopplerCli } = runtime;
 const spareCodexUsage = createCodexAccountUsage({codexBin:config.codexBin,accounts:codexAccounts,cacheTtlMs:5_000});
 const spare = createSpareScheduler({db,manager,loadAccounts:async () => {
   const claude: SpareAccount[] = await Promise.all(secrets.listClaudeAccounts().map(async a => {
-    const base: SpareAccount = {provider:'claude',accountId:a.id,label:a.label,credentialRevision:a.connectedAt,connected:false,paidUsageDisabled:false,capturedAt:null,source:null,windows:[]};
+    const base: SpareAccount = {provider:'claude',accountId:a.id,label:a.label,email:a.email,credentialRevision:a.connectedAt,connected:false,paidUsageDisabled:false,capturedAt:null,source:null,windows:[]};
     try {
       const token = secrets.getClaudeTokenFor(a.id);
       if (!token) return base;
@@ -123,7 +123,7 @@ const spare = createSpareScheduler({db,manager,loadAccounts:async () => {
     } catch { return base; }
   }));
   const codex = await spareCodexUsage.read();
-  return [...claude,...(codex.accounts ?? []).map(a=>({provider:'codex' as const,accountId:a.accountId,label:a.label,credentialRevision:a.credentialRevision,connected:a.connected === true,paidUsageDisabled:a.paidUsageDisabled === true,capturedAt:a.capturedAt,source:a.source,windows:a.windows}))];
+  return [...claude,...(codex.accounts ?? []).map(a=>({provider:'codex' as const,accountId:a.accountId,label:a.label,email:a.accountEmail,credentialRevision:a.credentialRevision,connected:a.connected === true,paidUsageDisabled:a.paidUsageDisabled === true,capturedAt:a.capturedAt,source:a.source,windows:a.windows}))];
 }});
 const stopResourceMonitor = startResourceMonitor(adapters);
 const claudeLimitReset = createClaudeLimitResetManager({

@@ -4,6 +4,7 @@ import type { ConversationManager } from '../../runtime/conversationManager.js';
 import type { CodexAccountStore } from '../../codex/accounts.js';
 import type { CodexUsageReader } from '../../usage/codex.js';
 import type { CodexUsageLimitEvent } from '../codexAppServer/adapter.js';
+import { reserveCeilingFor } from '../../usage/accountReserve.js';
 import {
   DEFAULT_EXHAUSTION_MS,
   createFailoverGuard,
@@ -85,6 +86,7 @@ export function createCodexAccountFailover(opts: CodexAccountFailoverOptions): C
       id: account.id,
       label: account.label,
       usedPercent: worstCodexUsedPercent(usageById.get(account.id)?.windows ?? []),
+      ceiling: reserveCeilingFor(account.email, account.label),
     }));
     const exclude = guard.exhausted(decisionMs);
     if (limitedId) exclude.add(limitedId);

@@ -9,7 +9,8 @@ import { createClaudeAdapter } from '../providers/claude/adapter.js';
 import { createCodexAccountFailover } from '../providers/codex/accountFailover.js';
 import { createCodexAccountStore, ensureCodexAccountHome, type CodexAccountStore } from '../codex/accounts.js';
 import { createCodexAccountUsage, type CodexUsageReader } from '../usage/codex.js';
-import { createClaudeAccountFailover } from '../providers/claude/accountFailover.js';
+import { createClaudeAccountFailover, createFailoverGuard } from '../providers/claude/accountFailover.js';
+import { createReserveGate } from '../usage/reserveGate.js';
 import type { ClaudeProbe } from '../usage/claudeProbe.js';
 import { createCodexAdapter } from '../providers/codexAppServer/adapter.js';
 import { createGrokAdapter } from '../providers/grok/adapter.js';
@@ -175,6 +176,27 @@ export function buildAgentRuntime({
   // Subscription-usage plumbing: the claude adapter forwards every stream
   // `rate_limit_event` into this store (passive capture); codex usage is fetched
   // on demand. Both surface via GET /api/usage.
+  // One exhaustion record per provider, shared by limit failover and the
+  // owner-reserve gate so neither hands work to an account the other knows is out.
+  const claudeGuard = createFailoverGuard();
+  const codexGuard = createFailoverGuard();
+  const reserveGate = createReserveGate({
+    claude: {
+      list: () => secrets.listClaudeAccounts(),
+      activeId: () => secrets.activeClaudeAccountId(),
+      setActive: (id) => secrets.setActiveClaudeAccount(id),
+      usage: () => usage.allClaudeAccounts(),
+      refresh: claudeProbe ? (maxAgeMs) => claudeProbe.refreshIfStale(maxAgeMs) : undefined,
+      guard: claudeGuard,
+    },
+    codex: {
+      list: () => codexAccounts.list(),
+      activeId: () => codexAccounts.activeAccountId(),
+      setActive: (id) => codexAccounts.setActive(id),
+      read: () => codexUsage.read(),
+      guard: codexGuard,
+    },
+  });
   const adapters = {
     claude: createClaudeAdapter({
       claudeBin: config.claudeBin,
@@ -186,8 +208,12 @@ export function buildAgentRuntime({
       accountRevisionFor: (id) => secrets.listClaudeAccounts().find(a=>a.id===id)?.connectedAt ?? null,
       onRateLimit: (info, accountId) => {
         usage.recordClaudeFor(accountId ?? LEGACY_ACCOUNT_ID, info, 'stream');
+        // New usage can put the active account at its owner reserve; move the
+        // next turn off it now rather than at spawn.
+        reserveGate.check('claude');
       },
       getAccountId: () => secrets.activeClaudeAccountId(),
+      reserveGate: () => reserveGate.check('claude'),
       onSessionLimit: (event) => {
         void claudeFailover.handleSessionLimit(event);
       },
@@ -212,6 +238,7 @@ export function buildAgentRuntime({
       // fallback keeps their already-rendered turns visible.
       legacyTranscriptsDir: path.join(config.dataDir, 'codex-transcripts'),
       getAccountId: () => codexAccounts.activeAccountId(),
+      reserveGate: () => reserveGate.check('codex'),
       // Every account is its own CODEX_HOME sharing the primary profile's
       // history through links; refresh those links before each spawn.
       codexHomeFor: (accountId) => ensureCodexAccountHome(codexAccounts.homeFor(accountId)),
@@ -338,8 +365,8 @@ export function buildAgentRuntime({
   });
 
   // Wire recovery as part of runtime construction so a boot caller cannot omit it.
-  const claudeFailover = createClaudeAccountFailover({ db, secrets, usage, manager, probe: claudeProbe });
-  const codexFailover = createCodexAccountFailover({ db, accounts: codexAccounts, usage: codexUsage, manager });
+  const claudeFailover = createClaudeAccountFailover({ db, secrets, usage, manager, probe: claudeProbe, guard: claudeGuard });
+  const codexFailover = createCodexAccountFailover({ db, accounts: codexAccounts, usage: codexUsage, manager, guard: codexGuard });
 
   return {
     adapters,

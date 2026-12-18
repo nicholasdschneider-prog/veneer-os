@@ -5,6 +5,7 @@ import type { SecretStore } from '../../secrets/store.js';
 import type { ClaudeProbe } from '../../usage/claudeProbe.js';
 import type { UsageStore } from '../../usage/store.js';
 import { parseClaudeLimitReset } from './rateLimitMessage.js';
+import { reserveCeilingFor } from '../../usage/accountReserve.js';
 
 /**
  * Automatic Claude account failover.
@@ -54,6 +55,21 @@ export interface FailoverCandidate {
   label: string;
   /** Worst window, whole percent. null = no telemetry stored for this account yet. */
   usedPercent: number | null;
+  /**
+   * Highest percent Veneer may use (100 - owner reserve, accountReserve.ts).
+   * Below 100 the account is reserved: ineligible at or above the ceiling and
+   * whenever its usage is unknown. Omitted = 100.
+   */
+  ceiling?: number;
+}
+
+function isReserved(account: FailoverCandidate): boolean {
+  return (account.ceiling ?? 100) < 100;
+}
+
+/** A reserved account counts only with a reading under its ceiling. */
+function withinReserve(account: FailoverCandidate): boolean {
+  return !isReserved(account) || (account.usedPercent !== null && account.usedPercent < account.ceiling!);
 }
 
 /** Worst headroom window across an account's snapshots; null when it has none. */
@@ -79,6 +95,7 @@ export function pickFailoverAccount(
   const eligible = candidates.filter(
     (account) =>
       !exclude.has(account.id) &&
+      withinReserve(account) &&
       (account.usedPercent === null || account.usedPercent <= HEADROOM_CUTOFF_PERCENT),
   );
   if (eligible.length === 0) return null;
@@ -86,6 +103,38 @@ export function pickFailoverAccount(
     (a, b) =>
       (a.usedPercent ?? Infinity) - (b.usedPercent ?? Infinity) || a.id.localeCompare(b.id),
   )[0]!;
+}
+
+export type ReserveDecision =
+  | { action: 'stay' }
+  | { action: 'switch'; to: FailoverCandidate }
+  | { action: 'refuse'; account: FailoverCandidate; reserve: number };
+
+/**
+ * Pre-spawn check for the active account's owner reserve. An unreserved or
+ * in-bounds active account stays. A reserved one at its ceiling (or with no
+ * reading) hands over to the best other account: one with normal headroom
+ * first, else any unreserved account not known to be exhausted, even past the
+ * failover cutoff (it is still the business's own allowance). With nowhere to
+ * go, a reserved account at its ceiling refuses the turn; one with no reading
+ * stays, since nothing shows it is at the reserve.
+ */
+export function decideReserve(
+  candidates: FailoverCandidate[],
+  activeId: string | null,
+  exclude: ReadonlySet<string> = new Set(),
+): ReserveDecision {
+  const active = candidates.find((account) => account.id === activeId);
+  if (!active || withinReserve(active)) return { action: 'stay' };
+  const others = candidates.filter((account) => account.id !== active.id);
+  const next = pickFailoverAccount(others, exclude)
+    ?? [...others]
+      .filter((account) => !exclude.has(account.id) && !isReserved(account) && (account.usedPercent ?? 0) < 100)
+      .sort((a, b) => (a.usedPercent ?? Infinity) - (b.usedPercent ?? Infinity) || a.id.localeCompare(b.id))[0]
+    ?? null;
+  if (next) return { action: 'switch', to: next };
+  if (active.usedPercent === null) return { action: 'stay' };
+  return { action: 'refuse', account: active, reserve: 100 - active.ceiling! };
 }
 
 export interface FailoverGuard {
@@ -191,6 +240,7 @@ export function createClaudeAccountFailover(opts: ClaudeAccountFailoverOptions):
       id: account.id,
       label: account.label,
       usedPercent: worstUsedPercent(usageById.get(account.id)?.snapshots ?? []),
+      ceiling: reserveCeilingFor(account.email, account.label),
     }));
     const exclude = guard.exhausted(decisionMs);
     if (limitedId) exclude.add(limitedId);

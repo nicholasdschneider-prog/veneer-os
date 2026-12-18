@@ -1,9 +1,12 @@
 import type { UsageWindow } from '../usage/contract.js';
+import { reservePercentFor } from '../usage/accountReserve.js';
 
 export const SPARE_TIME_ZONE = 'America/Indiana/Indianapolis';
 export const SPARE_RESERVE = 1;
 export interface SpareAccount {
   provider: 'claude' | 'codex'; accountId: string; label: string;
+  /** Account email, for owner reserves (accountReserve.ts). */
+  email?: string | null;
   capturedAt: string | null; windows: UsageWindow[]; connected: boolean;
   paidUsageDisabled: boolean; source: string | null;
   credentialRevision?: string;
@@ -32,9 +35,10 @@ export function eligibility(account: SpareAccount, now: number): SpareEligibilit
   // Check the complete interval in real time: DST and midnight need no guessed offset.
   for (let t = now; t < resetMs; t += 60_000) if (businessHours(t)) return no('Business hours before reset');
   const used = Math.max(...windows.map(w => w.usedPercent));
-  if (used >= 100 - SPARE_RESERVE) return no('1% reserve reached');
+  const reserve = Math.max(SPARE_RESERVE, reservePercentFor(account.email, account.label));
+  if (used >= 100 - reserve) return no(`${reserve}% reserve reached`);
   // Near the reserve, stop early rather than gambling on another long generation.
-  if (used >= 98) return no('Allowance too close to reserve for another batch');
+  if (used >= 100 - reserve - 1) return no('Allowance too close to reserve for another batch');
   if (windows.some(w => /rejected|blocked|exceeded/.test(w.status ?? ''))) return no('Provider limit');
   const earliestReset = Math.min(...windows.map(w => Date.parse(w.resetsAt!)));
   const deadlineMs = Math.min(now + 120_000, earliestReset - 30_000);

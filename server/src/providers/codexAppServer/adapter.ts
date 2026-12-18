@@ -200,6 +200,8 @@ export interface CodexAdapterOptions {
    * its own CODEX_HOME, so each gets its own long-lived app-server.
    */
   getAccountId?: () => string | null;
+  /** Owner-reserve check before an unbound turn spawns; a string refuses the turn. */
+  reserveGate?: () => string | null;
   /** CODEX_HOME for an account; called before every spawn so the profile is ready. */
   codexHomeFor?: (accountId: string) => string;
   /**
@@ -318,6 +320,10 @@ export function createCodexAdapter(opts: CodexAdapterOptions): ProviderAdapter {
 
   function runTurn(spec: TurnSpec, onEvent: (e: ConversationEvent) => void, onSessionId?: (id: string) => void): TurnHandle {
     const turnId = spec.turnId;
+    if (!spec.subscriptionAccountId) {
+      const refusal = opts.reserveGate?.() ?? null;
+      if (refusal) return deniedTurn(turnId, onEvent, refusal);
+    }
     // Captured at spawn: the active account is one global setting, so it can
     // move while the turn runs; usage attribution stays with this one.
     const spawnAccountId = spec.subscriptionAccountId ?? opts.getAccountId?.() ?? null;

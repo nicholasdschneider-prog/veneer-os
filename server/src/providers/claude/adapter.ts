@@ -121,6 +121,8 @@ export interface ClaudeAdapterOptions {
   onRateLimit?: (info: RateLimitInfo, accountId: string | null) => void;
   /** Id of the account `getOauthToken` currently resolves to; read once per spawn. */
   getAccountId?: () => string | null;
+  /** Owner-reserve check before an unbound turn spawns; a string refuses the turn. */
+  reserveGate?: () => string | null;
   /**
    * The turn ended because the subscription hit its session limit (a 429
    * `rate_limit` assistant message followed by a failed result). Drives
@@ -283,6 +285,10 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions): ProviderAdapter
   // changes mid-conversation, unlike Codex which discovers its own.
   function runTurn(spec: TurnSpec, onEvent: (e: ConversationEvent) => void): TurnHandle {
     const turnId = spec.turnId;
+    if (!spec.subscriptionAccountId) {
+      const refusal = opts.reserveGate?.() ?? null;
+      if (refusal) return deniedTurn(turnId, onEvent, refusal);
+    }
     // The normal Claude provider takes the agent environment (Full Access runs
     // under the login account's HOME; Pro's Claude profile stays pinned by
     // CLAUDE_CONFIG_DIR either way) and overlays the in-app token. Alternate
