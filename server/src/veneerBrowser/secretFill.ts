@@ -2,6 +2,7 @@ import { assertDopplerSecretName } from '../secrets/doppler.js';
 import { readSecretValue, type SecretAccessDeps } from '../secrets/readSecret.js';
 import type { VeneerBrowserManager } from './manager.js';
 import { findEmailCode, MAX_EMAIL_WAIT_SECONDS, type EmailCodeSource } from './emailCode.js';
+import { matchSecretOption, parseSelectOptions, type SelectOption } from './secretSelect.js';
 import { findSmsCode } from './smsCode.js';
 import { generateTotp, parseTotpSeed } from './totp.js';
 
@@ -26,6 +27,9 @@ const NON_TEXT_INPUT_TYPES = new Set([
  * different thing entirely and arrives here as null, never as ''.
  */
 const CONTENTEDITABLE_ON = new Set(['', 'true', 'plaintext-only']);
+
+/** classifyProbe's generic refusal; fill_secret then checks for a native drop-down. */
+const NOT_A_TEXT_INPUT = 'target is not a text input';
 
 export type FillTargetKind = 'input' | 'contenteditable';
 
@@ -106,7 +110,7 @@ export function classifyProbe(signals: ProbeSignals): FillTargetClassification {
   if (masked || style('cursor') === 'text') {
     return { ok: true, kind: 'input', masked, ...(type ? { inputType: type } : {}) };
   }
-  return { ok: false, reason: 'target is not a text input' };
+  return { ok: false, reason: NOT_A_TEXT_INPUT };
 }
 
 // ---------------------------------------------------------------------------
@@ -625,6 +629,84 @@ async function fillSecretIntoFrame(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Native drop-downs.
+//
+// A checkout's expiration month and year are usually two <select> elements.
+// The CLI has no tag read, so a ref that classifyProbe refused as "not a text
+// input" gets one more look: its innerHTML. Only a native drop-down holds
+// nothing but <option>/<optgroup> markup. The option is chosen here, in the
+// runner, and only its value goes onto the select command line, redacted.
+// After the select, the element's value is read back (server side only) to
+// prove the page took it, because the CLI's select reports success even on an
+// element that is not a drop-down.
+// ---------------------------------------------------------------------------
+
+const SELECT_NO_MATCH =
+  'None of the options in that drop-down matches the stored value, so nothing was selected. The secret should hold the month or year as the page lists it (for example 03, March or 2028).';
+const SELECT_AMBIGUOUS =
+  'More than one option in that drop-down matches the stored value, so nothing was selected.';
+const SELECT_NOT_APPLIED =
+  'The page did not take the option for that drop-down. Take a fresh read and check the target.';
+
+interface SelectProbe { options: SelectOption[]; pageUrl: string }
+
+/** PRIVACY: like probeFillTarget, nothing read here leaves this function except the parsed list. */
+export async function probeSelectTarget(deps: SecretFillDeps, target: string): Promise<SelectProbe | null> {
+  const run = await deps.manager.runCommands(deps.userId, deps.conversationId, [
+    ['get', 'url'],
+    ['get', 'attr', target, 'type', '--json'],
+    ['get', 'html', target, '--json'],
+  ]);
+  if (run.failure || run.steps.length < 3) return null;
+  const stdout = (index: number): string => run.steps[index]?.result.stdout ?? '';
+  const type = attrValue(stdout(1));
+  if (!type.ok || type.value !== null) return null;
+  const html = jsonPayload(stdout(2))?.html;
+  if (typeof html !== 'string') return null;
+  const options = parseSelectOptions(html);
+  if (!options) return null;
+  return { options, pageUrl: stdout(0).trim().split('\n')[0]?.trim() ?? '' };
+}
+
+export async function selectWithResolvedValue(
+  deps: SecretFillDeps,
+  input: { target: string; value: string; options: SelectOption[] },
+): Promise<void> {
+  const { target, value } = input;
+  const match = matchSecretOption(input.options, value);
+  if (!match.ok) throw new Error(match.reason === 'ambiguous' ? SELECT_AMBIGUOUS : SELECT_NO_MATCH);
+  const redact = [value, match.value];
+  const run = await deps.manager.runCommands(deps.userId, deps.conversationId, [['select', target, match.value]], { redact });
+  // The CLI's own failure text may echo the option, so it is never passed on.
+  if (run.failure) throw new Error(SELECT_NOT_APPLIED);
+  rememberSecretField(deps.conversationId, target);
+  const check = await deps.manager.runCommands(deps.userId, deps.conversationId, [['get', 'value', target, '--json']]);
+  const after = check.failure ? undefined : jsonPayload(check.steps[0]?.result.stdout ?? '')?.value;
+  if (after !== match.value) throw new Error(SELECT_NOT_APPLIED);
+}
+
+async function selectSecretOption(
+  deps: SecretToolDeps,
+  input: { target: string; name: string; project?: string; config?: string; select: SelectProbe },
+): Promise<string> {
+  const { target, name, project, config, select } = input;
+  const secret = await readSecretValue(secretAccess(deps), {
+    name,
+    ...(project ? { project } : {}),
+    ...(config ? { config } : {}),
+  });
+  try {
+    await selectWithResolvedValue(deps, { target, value: secret.value, options: select.options });
+  } catch (error) {
+    throw scrubbed(error, secret.value);
+  }
+  return `${JSON.stringify({ ok: true, secret_name: name, target, kind: 'select' })}\n${SELECT_FIELD_NOTE}`;
+}
+
+const SELECT_FIELD_NOTE =
+  'The matching option is selected. A read shows the page\'s drop-downs as they are; do not repeat the chosen option in chat.';
+
 export async function fillSecretTool(deps: SecretToolDeps, args: Record<string, unknown>): Promise<string> {
   const frame = optionalSegment(args.frame);
   const name = requireSecretName(args.secret_name);
@@ -647,7 +729,20 @@ export async function fillSecretTool(deps: SecretToolDeps, args: Record<string, 
     // Refused before any page or Doppler work: with capture on, the POST that
     // carries this password would be recorded in full.
     if (deps.captureGranted) throw new Error(CAPTURE_SECRET_REFUSAL);
-    const probe = await probeFillTarget(deps, target);
+    let probe: FillProbe;
+    try {
+      probe = await probeFillTarget(deps, target);
+    } catch (error) {
+      if ((error as Error)?.message !== NOT_A_TEXT_INPUT) throw error;
+      const select = await probeSelectTarget(deps, target);
+      if (!select) throw error;
+      pageUrl = select.pageUrl;
+      const result = await selectSecretOption(deps, {
+        target, name, select, ...(project ? { project } : {}), ...(config ? { config } : {}),
+      });
+      logFill('fill_secret', deps, { secret: name, project, config, target, kind: 'select', url: pageUrl }, true);
+      return result;
+    }
     pageUrl = probe.pageUrl;
     const secret = await readSecretValue(secretAccess(deps), {
       name,

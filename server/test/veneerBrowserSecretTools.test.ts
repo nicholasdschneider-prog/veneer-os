@@ -14,6 +14,7 @@ import { readSecretValue } from '../src/secrets/readSecret.js';
 import type { SecretAccessDeps } from '../src/secrets/readSecret.js';
 import { handleVeneerBrowserMcp } from '../src/veneerBrowser/mcp.js';
 import { classifyProbe, clearSecretFields, iframeAttributeSelector } from '../src/veneerBrowser/secretFill.js';
+import { matchSecretOption, parseSelectOptions } from '../src/veneerBrowser/secretSelect.js';
 import { findSmsCode, SmsCodeError } from '../src/veneerBrowser/smsCode.js';
 import { EmailCodeError, findEmailCode, type EmailCodeSource } from '../src/veneerBrowser/emailCode.js';
 import type { VeneerBrowserManager } from '../src/veneerBrowser/manager.js';
@@ -108,13 +109,28 @@ const PLAIN_DIV = element({ styles: { cursor: 'auto', appearance: 'none' } });
  */
 /** What the frame probe's page script reports; see frameProbeScript. */
 let frameCounts: Record<string, unknown> = { by: 'title', matches: 1, iframes: 1, visible: 1 };
+/** innerHTML `get html` reports; a native drop-down's is its option list. */
+let elementHtml = '';
+/** What `get value` reports after a select; null mirrors the selected option. */
+let valueAfterSelect: string | null = null;
+let lastSelected = '';
 
 function cliStdout(command: string[], fixture: ElementFixture, url: string, leak: string): string {
   if (command[0] === 'eval' && command.includes('--json')) {
     return JSON.stringify({ success: true, data: { lifecycle: { ok: true }, origin: url, result: JSON.stringify(frameCounts) }, error: null });
   }
+  if (command[0] === 'select') {
+    lastSelected = command[2] ?? '';
+    return JSON.stringify({ success: true, data: { selected: [lastSelected] }, error: null });
+  }
   if (command[0] !== 'get') return '';
   if (command[1] === 'url') return `${url}\n`;
+  if (command[1] === 'html') {
+    return JSON.stringify({ success: true, data: { lifecycle: { ok: true }, html: elementHtml }, error: null });
+  }
+  if (command[1] === 'value') {
+    return JSON.stringify({ success: true, data: { value: valueAfterSelect ?? lastSelected }, error: null });
+  }
   if (command[1] === 'attr') {
     const name = command[3];
     const value = name === 'type'
@@ -296,6 +312,9 @@ describe('Veneer Browser credential tools', () => {
     pageUrl = 'https://acme.example/login';
     leak = '';
     frameCounts = { by: 'title', matches: 1, iframes: 1, visible: 1 };
+    elementHtml = '';
+    valueAfterSelect = null;
+    lastSelected = '';
     auditLines.length = 0;
     captureGrantActive.mockImplementation(() => false);
     runCommand.mockImplementation(async () => ({ stdout: 'ok', stderr: '', exitCode: 0, screenshotPath: null }));
@@ -394,9 +413,11 @@ describe('Veneer Browser credential tools', () => {
     expect(result.isError).toBe(true);
     expect(result.content[0]!.text).toMatch(/not a text input/);
     expect(readSecret).not.toHaveBeenCalled();
-    // Only the probe ran; nothing was typed anywhere.
-    expect(runCommands).toHaveBeenCalledTimes(1);
+    // Only the probes ran (text field, then drop-down); nothing was typed or selected.
     expect(runCommands.mock.calls[0]![2]).toEqual(probeBatch('@e3'));
+    for (const [, , commands] of runCommands.mock.calls) {
+      for (const command of commands) expect(['get']).toContain(command[0]);
+    }
   });
 
   it('accepts a textarea and a contenteditable the same way it accepts an input', async () => {
@@ -410,6 +431,70 @@ describe('Veneer Browser credential tools', () => {
       expect(result.isError).toBeUndefined();
       expect(runCommands.mock.calls[1]![2]).toEqual([['fill', '@e3', PASSWORD]]);
     }
+  });
+
+  const MONTH_SELECT = '<option value="">Month</option><option value="1">01 - Jan</option><option value="2">02 - Feb</option>'
+    + '<option value="3">03 - Mar</option><option value="12">12 - Dec</option>';
+  const SELECT_ELEMENT = element({ styles: { cursor: 'default' } });
+
+  it('sets a native drop-down from a secret without the value reaching the agent', async () => {
+    fixture = SELECT_ELEMENT;
+    elementHtml = MONTH_SELECT;
+    readSecret.mockImplementation(async () => ({ name: 'CARD_EXP_MONTH', project: 'ervp', config: 'prd', value: '03' }));
+    const result = await call('fill_secret', { target: '@e5', secret_name: 'CARD_EXP_MONTH' });
+    expect(result.isError).toBeUndefined();
+    const [first, note] = result.content[0]!.text.split('\n');
+    expect(JSON.parse(first!)).toEqual({ ok: true, secret_name: 'CARD_EXP_MONTH', target: '@e5', kind: 'select' });
+    expect(note).toMatch(/do not repeat the chosen option/);
+    expect(result.content[0]!.text).not.toMatch(/03|Mar/);
+    const selectCall = runCommands.mock.calls.find((c) => c[2][0]![0] === 'select')!;
+    expect(selectCall[2]).toEqual([['select', '@e5', '3']]);
+    expect(selectCall[3]).toEqual({ redact: ['03', '3'] });
+    expect(auditLines).toHaveLength(1);
+    expect(auditLines[0]).toContain('kind=select');
+    expect(auditLines[0]).not.toMatch(/03|Mar/);
+    // The filled drop-down joins the readback guard.
+    const read = await call('run', { args: ['get', 'value', '@e5'] });
+    expect(read.isError).toBe(true);
+  });
+
+  it('refuses a drop-down with no matching or two matching options, selecting nothing', async () => {
+    fixture = SELECT_ELEMENT;
+    elementHtml = MONTH_SELECT;
+    readSecret.mockImplementation(async () => ({ name: 'CARD_EXP_MONTH', project: 'ervp', config: 'prd', value: 'Smarch' }));
+    const none = await call('fill_secret', { target: '@e5', secret_name: 'CARD_EXP_MONTH' });
+    expect(none.isError).toBe(true);
+    expect(none.content[0]!.text).toMatch(/nothing was selected/);
+    expect(none.content[0]!.text).not.toContain('Smarch');
+    expect(runCommands.mock.calls.some((c) => c[2][0]![0] === 'select')).toBe(false);
+
+    vi.clearAllMocks();
+    elementHtml = '<option value="a">March</option><option value="b">03</option>';
+    readSecret.mockImplementation(async () => ({ name: 'CARD_EXP_MONTH', project: 'ervp', config: 'prd', value: '3' }));
+    const two = await call('fill_secret', { target: '@e5', secret_name: 'CARD_EXP_MONTH' });
+    expect(two.isError).toBe(true);
+    expect(two.content[0]!.text).toMatch(/More than one option/);
+    expect(runCommands.mock.calls.some((c) => c[2][0]![0] === 'select')).toBe(false);
+  });
+
+  it('reports a select the page did not take, without echoing the option', async () => {
+    fixture = SELECT_ELEMENT;
+    elementHtml = MONTH_SELECT;
+    valueAfterSelect = '';
+    readSecret.mockImplementation(async () => ({ name: 'CARD_EXP_MONTH', project: 'ervp', config: 'prd', value: '12' }));
+    const result = await call('fill_secret', { target: '@e5', secret_name: 'CARD_EXP_MONTH' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toMatch(/did not take the option/);
+    expect(result.content[0]!.text).not.toContain('12');
+  });
+
+  it('still refuses a button, which has no option list, before reading the secret', async () => {
+    fixture = BUTTON;
+    elementHtml = 'Pay now';
+    const result = await call('fill_secret', { target: '@e3', secret_name: 'ACME_PASSWORD' });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toMatch(/not a text input/);
+    expect(readSecret).not.toHaveBeenCalled();
   });
 
   it('refuses a secret fill while advanced capture is on, before touching the page', async () => {
@@ -736,6 +821,53 @@ describe('Veneer Browser credential tools', () => {
     expect(malformed.content[0]!.text).toMatch(/SCREAMING_SNAKE_CASE/);
     expect(runCommands).not.toHaveBeenCalled();
     expect(readSecret).not.toHaveBeenCalled();
+  });
+});
+
+describe('secret drop-down matching', () => {
+  it('reads only option markup as a drop-down', () => {
+    expect(parseSelectOptions('<option value="">Year</option>\n<optgroup label="x"><option>2027</option><option disabled>2028</option></optgroup>')).toEqual([
+      { value: '', text: 'Year', disabled: false },
+      { value: '2027', text: '2027', disabled: false },
+      { value: '2028', text: '2028', disabled: true },
+    ]);
+    expect(parseSelectOptions('')).toBeNull();
+    expect(parseSelectOptions('<span>Pay</span>')).toBeNull();
+    expect(parseSelectOptions('<option>1</option><div>x</div>')).toBeNull();
+    expect(parseSelectOptions('<option value="a&amp;b">A &amp; B</option>')).toEqual([{ value: 'a&b', text: 'A & B', disabled: false }]);
+  });
+
+  const months = parseSelectOptions('<option value="">Month</option>'
+    + ['01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12'].map((m) => `<option value="${m}">${m}</option>`).join(''))!;
+  const named = parseSelectOptions('<option value="">--</option><option value="Jan">January</option><option value="Mar">March</option><option value="Dec">December</option>')!;
+  const years = parseSelectOptions('<option value="">Year</option><option value="27">2027</option><option value="28">2028</option>')!;
+  const fullYears = parseSelectOptions('<option>2027</option><option>2028</option><option>2029</option>')!;
+
+  it('matches a month written any common way', () => {
+    for (const secret of ['3', '03', 'mar', 'March', ' MARCH ']) {
+      expect(matchSecretOption(months, secret)).toEqual({ ok: true, value: '03' });
+      expect(matchSecretOption(named, secret)).toEqual({ ok: true, value: 'Mar' });
+    }
+    expect(matchSecretOption(months, '12')).toEqual({ ok: true, value: '12' });
+    expect(matchSecretOption(named, '12')).toEqual({ ok: true, value: 'Dec' });
+    expect(matchSecretOption(named, '1')).toEqual({ ok: true, value: 'Jan' });
+  });
+
+  it('matches a year written with two or four digits', () => {
+    for (const secret of ['28', '2028']) {
+      expect(matchSecretOption(years, secret)).toEqual({ ok: true, value: '28' });
+      expect(matchSecretOption(fullYears, secret)).toEqual({ ok: true, value: '2028' });
+    }
+  });
+
+  it('never picks a placeholder, a disabled option, or a guess', () => {
+    expect(matchSecretOption(months, '')).toEqual({ ok: false, reason: 'no_match' });
+    expect(matchSecretOption(months, 'Month')).toEqual({ ok: false, reason: 'no_match' });
+    expect(matchSecretOption(months, '13')).toEqual({ ok: false, reason: 'no_match' });
+    expect(matchSecretOption(fullYears, '2031')).toEqual({ ok: false, reason: 'no_match' });
+    expect(matchSecretOption(parseSelectOptions('<option disabled>2028</option>')!, '2028')).toEqual({ ok: false, reason: 'no_match' });
+    expect(matchSecretOption(parseSelectOptions('<option value="a">March</option><option value="b">03</option>')!, '3'))
+      .toEqual({ ok: false, reason: 'ambiguous' });
   });
 });
 
