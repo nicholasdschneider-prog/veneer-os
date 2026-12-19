@@ -112,6 +112,34 @@ describe('remote MCP connectors (OAuth)', () => {
     expect(store.size).toBe(0); // Registration is not an authenticated account.
   });
 
+  it('finds Higgsfield sign-in settings under its Clerk issuer path', async () => {
+    const def = connectorDef('higgsfield')!.remoteMcp!;
+    expect(def).toEqual({ url: 'https://mcp.higgsfield.ai/mcp', scope: 'openid email offline_access' });
+    const calls: { url: string; init?: RequestInit }[] = [];
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input); calls.push({ url, init });
+      const bodies: Record<string, unknown> = {
+        'https://mcp.higgsfield.ai/.well-known/oauth-protected-resource/mcp': {
+          resource: 'https://mcp.higgsfield.ai/mcp', authorization_servers: ['https://higgsfield.ai/_clerk'],
+        },
+        // Clerk serves only the path forms; the bare origin address is a 404 page.
+        'https://higgsfield.ai/_clerk/.well-known/oauth-authorization-server': {
+          issuer: 'https://higgsfield.ai/_clerk',
+          authorization_endpoint: 'https://higgsfield.ai/_clerk/oauth/authorize', token_endpoint: 'https://higgsfield.ai/_clerk/oauth/token',
+          registration_endpoint: 'https://higgsfield.ai/_clerk/oauth/register', code_challenge_methods_supported: ['S256'],
+        },
+        'https://higgsfield.ai/_clerk/oauth/register': { client_id: 'fixture-higgsfield-client' },
+      };
+      return Response.json(bodies[url] ?? {}, { status: bodies[url] ? 200 : 404 });
+    }) as typeof fetch;
+    const client = createRemoteMcp({ db, secrets }, fetcher);
+    const url = new URL(await client.begin(def, { id: install(), userId: 1 }, 'https://veneer.test', 'Veneer'));
+    expect(url.origin + url.pathname).toBe('https://higgsfield.ai/_clerk/oauth/authorize');
+    expect(Object.fromEntries(url.searchParams)).toMatchObject({ scope: 'openid email offline_access', resource: 'https://mcp.higgsfield.ai/mcp', client_id: 'fixture-higgsfield-client' });
+    expect(calls.map((c) => c.url)).toContain('https://higgsfield.ai/.well-known/oauth-authorization-server/_clerk');
+    expect(calls.map((c) => c.url)).not.toContain('https://higgsfield.ai/.well-known/oauth-authorization-server');
+  });
+
   it('gives a chat the loopback proxy and its key, never a provider token', async () => {
     const id = install(); await signIn(id);
     const row = db.prepare('SELECT * FROM user_connectors WHERE id=?').get(id) as { id: number; config_json: string };
@@ -158,7 +186,7 @@ describe('remote MCP connectors (OAuth)', () => {
     });
     afterEach(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
-    it.each(['runway', 'vibe'])('%s installs as pending, binds OAuth to its owner, reconnects and forgets on uninstall', async (slug) => {
+    it.each(['runway', 'vibe', 'higgsfield'])('%s installs as pending, binds OAuth to its owner, reconnects and forgets on uninstall', async (slug) => {
       const started = await (await fetch(`${base}/api/connectors/${slug}/install`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'veneer.test' }, body: '{}' })).json() as { status: string; redirectUrl: string; error?: string };
       expect(started.error).toBeUndefined();
       expect(started.status).toBe('pending');

@@ -208,6 +208,14 @@ export const CONNECTOR_DEFS: ConnectorDef[] = [
     remoteMcp: { url: 'https://mcp.runwayml.com/mcp', scope: 'api:read_write' },
   },
   {
+    slug: 'higgsfield',
+    name: 'Higgsfield',
+    description: 'Generate and edit video and images with Higgsfield models (including Muse Video 2), check credit balance, and prepare TikTok drafts. Uses the credits on the Higgsfield plan you sign in with.',
+    kind: 'remote_mcp',
+    // Published protected-resource scopes: https://mcp.higgsfield.ai/.well-known/oauth-protected-resource/mcp
+    remoteMcp: { url: 'https://mcp.higgsfield.ai/mcp', scope: 'openid email offline_access' },
+  },
+  {
     slug: 'gmail',
     name: 'Gmail',
     description: 'Read, search, draft, and send email from your Gmail account.',

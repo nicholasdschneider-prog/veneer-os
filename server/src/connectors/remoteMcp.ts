@@ -81,12 +81,24 @@ export async function discover(fetcher: Fetch, mcpUrl: string) {
     const found = await json(fetcher, candidate).catch(() => null);
     const servers = found?.status === 200 ? found.body.authorization_servers : null;
     if (Array.isArray(servers) && typeof servers[0] === 'string') {
-      issuer = new URL(httpsUrl(servers[0], 'authorization server')).origin;
+      issuer = httpsUrl(servers[0], 'authorization server').replace(/\/+$/, '');
       if (typeof found!.body.resource === 'string') resource = found!.body.resource;
       break;
     }
   }
-  const metadata = await json(fetcher, `${issuer}/.well-known/oauth-authorization-server`);
+  // RFC 8414: an issuer with a path (Clerk serves https://host/_clerk) publishes its metadata at
+  // the path-inserted address; many servers also serve it under the issuer path, so try both.
+  const issuerUrl = new URL(issuer);
+  const issuerPath = issuerUrl.pathname === '/' ? '' : issuerUrl.pathname.replace(/\/+$/, '');
+  const metadataCandidates = [...new Set([
+    `${issuerUrl.origin}/.well-known/oauth-authorization-server${issuerPath}`,
+    `${issuerUrl.origin}${issuerPath}/.well-known/oauth-authorization-server`,
+  ])];
+  let metadata: { status: number; body: Record<string, unknown> } = { status: 0, body: {} };
+  for (const candidate of metadataCandidates) {
+    metadata = await json(fetcher, candidate).catch(() => ({ status: 0, body: {} }));
+    if (metadata.status === 200) break;
+  }
   if (metadata.status !== 200) throw new Error('The provider did not publish its sign-in settings.');
   const methods = metadata.body.code_challenge_methods_supported;
   if (!Array.isArray(methods) || !methods.includes('S256')) throw new Error('The provider does not support the required secure sign-in (PKCE).');

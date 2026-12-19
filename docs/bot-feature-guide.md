@@ -745,3 +745,7 @@ The November 3 catalog announcement and full employee instructions label this re
 as staged pending an explicit maintenance window. Existing optional-tool prompts
 still reach fresh/resumed agents without expanding business authority. See
 [repair evidence and validation](./reports/spare-allowance/build968/report.md).
+
+## Higgsfield connector (December 19, 2026)
+
+Build #1329 adds the `higgsfield` remote MCP connector (`https://mcp.higgsfield.ai/mcp`, scope `openid email offline_access`) and the `higgsfield-connector` guide entry. Higgsfield signs in through Clerk, whose issuer has a path (`https://higgsfield.ai/_clerk`), so `discover()` now keeps the issuer path and tries the RFC 8414 path-inserted metadata address first, then the address under the issuer path. Issuers without a path resolve to the same single address as before. Nothing is connected by the release: each person signs in themselves.

@@ -226,6 +226,7 @@ describe('Composio connector catalog', () => {
       'paper',
       'vibe',
       'runway',
+      'higgsfield',
       'gmail',
       'googledrive',
       'googledocs',
