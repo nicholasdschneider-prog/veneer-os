@@ -180,7 +180,7 @@ describe('API', () => {
 });
 
 describe('push', () => {
-  it('pushes a Veneer reply in a James thread with turn stamping and batches within 15 minutes', async () => {
+  it('pushes finished work in a James thread as a self-contained v2 item and batches the next within 10 minutes', async () => {
     veneerReply(A, 'turn-a1', 'Retail updated. FYI the cover-only SKU had no cost.');
     await settle();
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -189,20 +189,27 @@ describe('push', () => {
     expect(init.headers.authorization).toBe('Bearer hook-key');
     expect(init.headers['x-veneer-signature']).toMatch(/^sha256=[0-9a-f]{64}$/);
     const payload = JSON.parse(init.body);
-    expect(payload).toMatchObject({ type: 'veneer.thread_update', reasons: ['reply'], thread: { thread_id: A, turn: 4, status: 'open' } });
-    expect(payload.reply_with.body.expected_turn).toBe(4);
+    expect(payload).toMatchObject({ type: 'veneer.push', version: 2, urgent: false });
+    expect(payload.items).toHaveLength(1);
+    expect(payload.items[0]).toMatchObject({
+      kind: 'final_result', no_reread: true, text: 'Retail updated. FYI the cover-only SKU had no cost.',
+      thread: { id: A, turn: 4, status: 'open' }, reply: { method: 'POST', body_template: { expected_turn: 4 } },
+    });
 
     clock += 60_000;
     veneerReply(A, 'turn-a2', 'Also checked the 24in width?');
     await settle();
-    expect(fetchMock).toHaveBeenCalledTimes(1); // batched
+    expect(fetchMock).toHaveBeenCalledTimes(1); // inside the 10-minute window
     clock += PUSH_GAP_MS;
     await link.tick();
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    // The question asked at turn 5 has now waited 15 minutes too: one batched push carries both.
     const second = JSON.parse(fetchMock.mock.calls[1]![1].body);
-    expect(second.reasons).toEqual(['reply', 'question_unanswered']);
-    expect(second.thread).toMatchObject({ turn: 5, status: 'waiting_on_james' });
+    expect(second.items.map((i: { kind: string }) => i.kind)).toEqual(['question_for_james']);
+    expect(second.items[0]).toMatchObject({ question: 'Also checked the 24in width?', thread: { turn: 5, status: 'waiting_on_james' } });
+    // No 15-minute question re-push any more.
+    clock += 3_600_000;
+    await link.tick();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('does not push replies in threads James neither started nor follows', async () => {
@@ -217,7 +224,7 @@ describe('push', () => {
     const res = await api('/api/james/test-push', { method: 'POST', body: JSON.stringify({ thread_id: A }) });
     expect((await res.json()).push).toMatchObject({ status: 'emailed', attempts: 2, emailed_to: 'nicks@mail.grokbot.com' });
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(sent[0]!.subject).toBe(`[VENEER thread ${A}] James REM costs`);
+    expect(sent[0]!.subject).toBe(`[VENEER URGENT thread ${A}] James REM costs`);
     failEmailTo = 'nicks@mail.grokbot.com';
     const res2 = await api('/api/james/test-push', { method: 'POST', body: JSON.stringify({ thread_id: A, simulate_webhook_failure: true }) });
     expect((await res2.json()).push).toMatchObject({ status: 'emailed', emailed_to: 'nick@elkhartrvparts.com' });
@@ -247,18 +254,17 @@ describe('push', () => {
     expect(quietEvents()).toHaveLength(1);
   });
 
-  it('sends the 8:30 AM ET heartbeat once a day', async () => {
+  it('posts no heartbeat; the 8:30 AM ET digest is one email carrying the inbox', async () => {
     clock = Date.parse('2026-10-13T12:31:00Z'); // 8:31 ET
     await link.tick();
     await link.tick();
-    const beats = fetchMock.mock.calls.filter((c) => JSON.parse(c[1].body).type === 'veneer.heartbeat');
-    expect(beats).toHaveLength(1);
-    const beat = JSON.parse(beats[0]![1].body);
+    expect(fetchMock.mock.calls.filter((c) => JSON.parse(c[1].body).type === 'veneer.heartbeat')).toHaveLength(0);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ to: 'nicks@mail.grokbot.com', subject: '[VENEER] Daily digest 2026-10-13' });
+    expect(sent[0]!.body).toContain('Inbox, not pushed (1;');
+    expect(sent[0]!.body).toContain('quiet (1):');
+    const beat = link.heartbeatPayload(clock, '2026-10-12T00:00:00Z');
     expect(beat.waiting_on_james.map((t: { thread_id: string }) => t.thread_id)).toContain(A);
-    expect(beat.suppressed).toMatchObject({ by_reason: { quiet: 1 }, threads: [{ thread_id: A, events: 1, reasons: ['quiet'] }] });
-    expect(beat.undelivered).toEqual([]);
-    // Nothing was held back, so the day gets no digest email.
-    expect(sent).toEqual([]);
   });
 });
 
@@ -306,9 +312,9 @@ describe('close, archive and email commands', () => {
     expect(fetchMock.mock.calls.filter((c) => JSON.parse(c[1].body).thread?.thread_id === E)).toHaveLength(0);
   });
 
-  it('marks a bot-sent message as bot-authored and a James mention as followed', () => {
+  it('marks a bot-sent message as bot-authored, and a James mention no longer follows', () => {
     userTurn(B, 'b-2', 'Nick-approved via James: archive the old report', { kind: 'agent', from: 'x', to: 'y' });
-    expect(getThread(db, B)).toMatchObject({ followed: 1 });
+    expect(getThread(db, B)).toMatchObject({ followed: 0 });
     const last = db.prepare('SELECT author FROM james_thread_messages WHERE conversation_id = ? ORDER BY turn DESC LIMIT 1').get(B);
     expect(last).toEqual({ author: 'bot' });
   });
@@ -441,9 +447,9 @@ describe('API v2: docs, projects, new threads, bots, idempotency', () => {
     veneerReply(G, 'g-james', 'Pong, James. Nothing needed.');
     veneerReply(G, 'g-later', 'Ticket 56 handled.');
     await link.flush({ force: true });
-    const pushes = fetchMock.mock.calls.map((c) => JSON.parse(c[1].body)).filter((p) => p.thread?.thread_id === G);
+    const pushes = fetchMock.mock.calls.flatMap((c) => JSON.parse(c[1].body).items ?? []).filter((i: { thread: { id: string } | null }) => i.thread?.id === G);
     expect(pushes).toHaveLength(1);
-    expect(pushes[0].events).toEqual([expect.objectContaining({ reason: 'reply', answers_james: true, excerpt: 'Pong, James. Nothing needed.' })]);
+    expect(pushes[0]).toMatchObject({ kind: 'final_result', text: 'Pong, James. Nothing needed.' });
     expect(getThread(db, G)).toMatchObject({ followed: 0, james_pending_since: null });
     expect((await api('/api/james/bots/Nobody/message', { method: 'POST', body: JSON.stringify({ text: 'x' }) })).status).toBe(404);
   });
@@ -549,8 +555,8 @@ describe('notify_james: a human-directed bot message to James', () => {
     expect(first).toMatchObject({ ok: true, replay: false, thread_id: H, authority_turn: nickTurn, ledger_turn: nickTurn + 1, status: 'sent', attempts: 1, emailed_to: null });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const payload = JSON.parse(fetchMock.mock.calls[0]![1].body);
-    expect(payload).toMatchObject({ reasons: ['notify'], push_id: first.push_id, thread: { thread_id: H, followed: false } });
-    expect(payload.events[0]).toMatchObject({ reason: 'notify', author: 'veneer', excerpt: 'James: rates are good now.', authority_turn: nickTurn });
+    expect(payload).toMatchObject({ type: 'veneer.push', push_id: first.push_id });
+    expect(payload.items[0]).toMatchObject({ kind: 'notify', urgent: false, text: 'James: rates are good now.', thread: { id: H } });
     expect(fetchMock.mock.calls[0]![1].headers['idempotency-key']).toBe(`veneer-james-push-${first.push_id}`);
     const replay = await (await notify(H, { text: 'James: rates are good now.', idempotency_key: 'piper-test-0001' })).json();
     expect(replay).toMatchObject({ ok: true, replay: true, push_id: first.push_id, status: 'sent' });
@@ -585,7 +591,7 @@ describe('notify_james: a human-directed bot message to James', () => {
     expect(urgent).toMatchObject({ status: 'emailed', attempts: 2, emailed_to: 'nicks@mail.grokbot.com' });
     expect(sent.map((m) => m.to)).toEqual(['nicks@mail.grokbot.com']);
     expect(sent[0]!.body).toContain('Refund of $412 needs Nick today.');
-    expect(JSON.parse(fetchMock.mock.calls[0]![1].body).events[0]).toMatchObject({ urgent_for_nick: 'money' });
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body).items[0]).toMatchObject({ urgent_for_nick: 'money', urgent: true });
   });
 });
 
@@ -605,36 +611,56 @@ describe('usage reduction: only actionable pushes, one daily digest', () => {
     expect((await api(`/api/james/threads/${G}/follow`, { method: 'POST', body: JSON.stringify({ follow: true }) })).status).toBe(200);
   });
 
-  it('records progress replies in a followed thread without a POST and pushes its question', async () => {
+  it('never pushes a thread Nick started, even a followed one with a question', async () => {
     userTurn(F, 'f-1', 'Check the label printer');
     veneerReply(F, 'f-2', 'Progress: 40 of 120 labels reprinted.');
-    await settle();
-    expect(fetchMock).not.toHaveBeenCalled();
-    expect(db.prepare("SELECT push_id, disposition, json_extract(detail_json, '$.actionable') AS actionable FROM james_push_events WHERE conversation_id = ? AND reason = 'reply'").all(F))
-      .toEqual([{ push_id: 0, disposition: 'suppressed', actionable: null }]);
-    expect(getThread(db, F)).toMatchObject({ turn: 2, status: 'open' });
     veneerReply(F, 'f-3', 'All reprinted.\n\nShould I void the old batch?');
     await settle();
-    expect(posts()).toHaveLength(1);
-    expect(posts()[0]).toMatchObject({ reasons: ['reply'], thread: { thread_id: F, status: 'waiting_on_james' } });
-    expect(posts()[0].events).toHaveLength(1);
-    expect(posts()[0].events[0]).toMatchObject({ actionable: 'waiting_on_james', asks_question: true });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT push_id, disposition, kind, json_extract(detail_json, '$.actionable') AS actionable FROM james_push_events WHERE conversation_id = ? AND reason = 'reply'").all(F))
+      .toEqual([
+        { push_id: 0, disposition: 'suppressed', kind: 'nick_thread', actionable: null },
+        { push_id: 0, disposition: 'suppressed', kind: 'nick_thread', actionable: null },
+      ]);
+    expect(getThread(db, F)).toMatchObject({ turn: 3, status: 'waiting_on_james' });
   });
 
-  it('pushes a reply that carries a new decision for Nick once', async () => {
-    db.prepare(`INSERT INTO bot_decisions (id, conversation_id, source_key, proposal_key, proposal_json, assignee_id)
-                VALUES ('dec-1', ?, 'case-1', 'p-1', '{}', 1)`).run(G);
+  it('pushes a reply that carries a new decision for Nick once, with the question and options', async () => {
+    db.prepare("UPDATE james_threads SET started_by = 'bot' WHERE conversation_id = ?").run(G);
+    db.prepare(`INSERT INTO bot_decisions (id, conversation_id, source_key, proposal_key, proposal_json, assignee_id, created_at, updated_at)
+                VALUES ('dec-1', ?, 'case-1', 'p-1', ?, 1, ?, ?)`).run(G, JSON.stringify({
+      question: 'Refund $40 on order 100200300?', recommendation: 'Refund it', consequence: 'Customer waits', blocked_action: 'refund',
+      choices: [{ id: 'yes', label: 'Refund $40', action: 'approve', answer: 'refund 40.00', recommended: true }, { id: 'no', label: 'Decline', action: 'reject' }],
+      evidence_items: [{ kind: 'record', label: 'Order total', text: 'Order 100200300 total $40.00', source: { system: 'shopify' } }],
+      as_of: { captured_at: '2026-10-22T17:59:00Z' },
+    }), new Date(clock).toISOString(), new Date(clock).toISOString());
     veneerReply(G, 'g-1', 'Raised a refund decision for Nick.');
     await settle();
     expect(posts()).toHaveLength(1);
-    expect(posts()[0].events[0]).toMatchObject({ actionable: 'needs_nick', needs_nick: ['dec-1'] });
+    expect(posts()[0].items[0]).toMatchObject({
+      kind: 'decision_for_nick', question: 'Refund $40 on order 100200300?', recommended_option: 'yes', consequence: 'Customer waits',
+      options: [{ id: 'yes', label: 'Refund $40', value: 'refund 40.00', recommended: true }, { id: 'no', label: 'Decline', value: null, recommended: false }],
+      facts: [{ label: 'Order total', text: 'Order 100200300 total $40.00', source: 'shopify', as_of: '2026-10-22T17:59:00Z' }],
+      decisions: [{ decision_id: 'dec-1' }],
+    });
     clock += PUSH_GAP_MS + 1;
     veneerReply(G, 'g-2', 'Still waiting on that decision.');
     await settle();
     expect(posts()).toHaveLength(1);
   });
 
+  it('does not push a decision Nick already saw in that chat', async () => {
+    clock += PUSH_GAP_MS + 1;
+    db.prepare(`INSERT INTO bot_decisions (id, conversation_id, source_key, proposal_key, proposal_json, assignee_id, created_at, updated_at)
+                VALUES ('dec-2', ?, 'case-2', 'p-2', ?, 1, ?, ?)`).run(G, JSON.stringify({ question: 'Reship?' }), new Date(clock - 60_000).toISOString(), new Date(clock - 60_000).toISOString());
+    userTurn(G, 'g-nick', 'I see the reship question, give me a minute');
+    veneerReply(G, 'g-nick', 'Okay, waiting on your reship answer.');
+    await settle();
+    expect(posts()).toHaveLength(0);
+  });
+
   it('pushes the answer to James in a chat he does not follow', async () => {
+    clock += PUSH_GAP_MS + 1;
     const turn = getThread(db, J)!.turn;
     const res = await api(`/api/james/bots/Finn/message`, { method: 'POST', body: JSON.stringify({ text: 'Is the feed fixed?', expected_turn: turn }) });
     expect(res.status).toBe(200);
@@ -642,56 +668,58 @@ describe('usage reduction: only actionable pushes, one daily digest', () => {
     veneerReply(J, 'j-1', 'Yes, the feed is fixed and verified.');
     await settle();
     expect(posts()).toHaveLength(1);
-    expect(posts()[0].events[0]).toMatchObject({ actionable: 'answers_james', answers_james: true });
+    expect(posts()[0].items[0]).toMatchObject({ kind: 'final_result', thread: { id: J } });
     veneerReply(J, 'j-2', 'Routine sweep: nothing new.');
     await settle();
     expect(posts()).toHaveLength(1);
   });
 
   it('holds a failed push for one digest email per day and never resends it', async () => {
+    const K = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    addConversation(K, 'James label reprint');
+    addDoc(K, 'user', 'From James for Nick: reprint the labels', new Date(clock).toISOString());
+    await link.tick();
+    expect(getThread(db, K)).toMatchObject({ started_by: 'james', followed: 0 });
     fetchMock.mockImplementation(async () => new Response('limit', { status: 400 }));
     clock += PUSH_GAP_MS + 1;
-    veneerReply(F, 'f-4', 'Voided.\n\nAlso reprint the 24in batch?');
+    veneerReply(K, 'k-4', 'Voided.\n\nAlso reprint the 24in batch?');
     await settle();
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    const held = db.prepare("SELECT id, status, emailed_to FROM james_pushes WHERE conversation_id = ? ORDER BY id DESC LIMIT 1").get(F) as { id: number; status: string; emailed_to: string | null };
+    const held = db.prepare("SELECT id, status, emailed_to FROM james_pushes WHERE conversation_id = ? ORDER BY id DESC LIMIT 1").get(K) as { id: number; status: string; emailed_to: string | null };
     expect(held).toMatchObject({ status: 'deferred_digest', emailed_to: null });
     expect(sent).toEqual([]);
     clock += 3 * 3_600_000;
     await link.tick();
-    // The unanswered question is a new nudge push; the held push itself is never POSTed again.
     expect(posts().filter((p) => p.push_id === held.id)).toHaveLength(2);
-    expect(posts().at(-1)).toMatchObject({ reasons: ['question_unanswered'] });
+    expect(fetchMock).toHaveBeenCalledTimes(2); // no question re-push
     // The webhook has been failing for 2+ hours: Nick is told once per outage.
-    veneerReply(F, 'f-5', 'Done.\n\nShall I close this?');
-    clock += PUSH_GAP_MS + 1;
+    veneerReply(K, 'k-5', 'Done.\n\nShall I close this?');
     await link.tick();
     clock += PUSH_GAP_MS + 1;
-    veneerReply(F, 'f-6', 'Ready.\n\nClose now?');
+    veneerReply(K, 'k-6', 'Ready.\n\nClose now?');
     await link.tick();
     expect(sent.map((m) => [m.to, m.subject])).toEqual([['nick@elkhartrvparts.com', '[VENEER] James webhook down for 2+ hours']]);
     sent.length = 0;
 
     fetchMock.mockImplementation(async () => new Response('{}', { status: 200 }));
     clock = Date.parse('2026-10-23T12:31:00Z'); // 8:31 ET
+    const before = posts().length;
     await link.tick();
-    const beat = posts().find((p) => p.type === 'veneer.heartbeat');
-    expect(beat.undelivered.map((p: { push_id: number }) => p.push_id)).toContain(held.id);
-    expect(beat.suppressed.by_reason).toMatchObject({ reply: 2 });
+    expect(posts().filter((p) => p.type === 'veneer.heartbeat')).toHaveLength(0);
+    expect(posts()).toHaveLength(before);
     expect(sent).toHaveLength(1);
     expect(sent[0]).toMatchObject({ to: 'nicks@mail.grokbot.com', subject: '[VENEER] Daily digest 2026-10-23' });
     expect(sent[0]!.body).toContain(`push ${held.id}`);
     expect(sent[0]!.body).toContain('Also reprint the 24in batch?');
+    expect(sent[0]!.body).toContain('nick_thread (2):');
     expect(db.prepare('SELECT status, emailed_to, digest_date FROM james_pushes WHERE id = ?').get(held.id))
       .toEqual({ status: 'emailed', emailed_to: 'nicks@mail.grokbot.com', digest_date: '2026-10-23' });
     expect(db.prepare("SELECT COUNT(*) AS n FROM james_pushes WHERE status = 'deferred_digest'").get()).toEqual({ n: 0 });
-    const beatsBefore = posts().filter((p) => p.type === 'veneer.heartbeat').length;
     clock += 60_000;
     await link.tick();
     clock += 3_600_000;
     await link.tick();
     expect(sent).toHaveLength(1);
-    expect(posts().filter((p) => p.type === 'veneer.heartbeat')).toHaveLength(beatsBefore);
   });
 });
 
@@ -702,7 +730,8 @@ describe('scheduled checks push James only when action is needed', () => {
   const RUN3 = '55555555-5555-4555-8555-555555555503';
   const BOT = '55555555-5555-4555-8555-555555555504';
   const PROMPT = 'You are the test vendor reply watch (James for Nick, Oct 12): read the fixture inbox and alert on new vendor replies.';
-  const pushesFor = (id: string) => fetchMock.mock.calls.map((c) => JSON.parse(c[1].body)).filter((p) => p.type === 'veneer.thread_update' && p.thread.thread_id === id);
+  const pushesFor = (id: string) => fetchMock.mock.calls.map((c) => JSON.parse(c[1].body)).filter((p) => p.type === 'veneer.push')
+    .flatMap((p) => p.items).filter((i: { thread: { id: string } | null }) => i.thread?.id === id);
   const runText = (title: string) => `This is the scheduled run of “${title}”, due Monday, December 14, 2026 at 9:00 AM (America/New_York).\n\n${PROMPT}`;
   function addRun(id: string, runId: string) {
     addConversation(id, 'Test vendor reply watch — Dec 14, 2026');
@@ -748,7 +777,7 @@ describe('scheduled checks push James only when action is needed', () => {
     await settle();
     const pushes = pushesFor(RUN2);
     expect(pushes).toHaveLength(1);
-    expect(pushes[0].events[0]).toMatchObject({ actionable: 'waiting_on_james', check: { task_id: TASK } });
+    expect(pushes[0]).toMatchObject({ kind: 'question_for_james', check: { task_id: TASK } });
     expect(pushes[0].context.how_we_got_here).toMatchObject({
       started_by: 'james',
       check: { kind: 'scheduled_task', name: 'Test vendor reply watch', purpose: PROMPT, schedule: { timezone: 'America/New_York' } },
@@ -760,7 +789,7 @@ describe('scheduled checks push James only when action is needed', () => {
   });
 
   it('pushes a run that raised a decision for Nick, carrying the question', async () => {
-    clock += 60_000;
+    clock += PUSH_GAP_MS + 1;
     addRun(RUN3, 'run-3');
     db.prepare('INSERT INTO bot_registrations (conversation_id, name, registered_by) VALUES (?, ?, 1)').run(RUN3, 'TestWatch');
     db.prepare(`INSERT INTO bot_decisions (id, conversation_id, source_key, proposal_key, proposal_json, assignee_id)
@@ -769,7 +798,7 @@ describe('scheduled checks push James only when action is needed', () => {
     await settle();
     const pushes = pushesFor(RUN3);
     expect(pushes).toHaveLength(1);
-    expect(pushes[0].events[0]).toMatchObject({ actionable: 'needs_nick', needs_nick: ['dec-check-1'] });
+    expect(pushes[0]).toMatchObject({ kind: 'decision_for_nick', question: 'Approve the fixture vendor credit of $0.00 for TEST-1?', decisions: [{ decision_id: 'dec-check-1', bot: 'TestWatch' }] });
     expect(pushes[0].context.still_open.decisions_needing_nick).toEqual([
       expect.objectContaining({ decision_id: 'dec-check-1', question: 'Approve the fixture vendor credit of $0.00 for TEST-1?' }),
     ]);
@@ -804,8 +833,7 @@ describe('scheduled checks push James only when action is needed', () => {
     veneerReply(RUN1, 'run1-james', 'The fixture inbox had no vendor mail since the last run.');
     await settle();
     expect(pushesFor(RUN1)).toHaveLength(1);
-    expect(pushesFor(RUN1)[0].events.at(-1)).toMatchObject({ actionable: 'answers_james' });
-    expect(pushesFor(RUN1)[0].events.at(-1).check).toBeUndefined();
+    expect(pushesFor(RUN1)[0]).toMatchObject({ kind: 'final_result', check: null });
   });
 
   it('groups check runs in the digest with their context', () => {
@@ -815,7 +843,7 @@ describe('scheduled checks push James only when action is needed', () => {
       name: 'Test vendor reply watch', kind: 'scheduled_task', runs: 3, pushed: 2, held_for_digest: 1,
       how_we_got_here: { purpose: PROMPT },
       last_run: { thread_id: RUN3 },
-      last_actionable: { thread_id: RUN3, reason: 'needs_nick' },
+      last_actionable: { thread_id: RUN3, reason: 'decision_for_nick' },
     });
     expect(check.still_open.map((o: { thread_id: string }) => o.thread_id).sort()).toEqual([RUN2, RUN3].sort());
     expect((beat.scheduled_checks as Array<Record<string, any>>).find((c) => c.check === 'routine:routine-1')).toMatchObject({ runs: 1, pushed: 0 });
@@ -823,5 +851,125 @@ describe('scheduled checks push James only when action is needed', () => {
     expect(email.text).toContain('Scheduled checks (2):');
     expect(email.text).toContain('Test vendor reply watch · 3 run(s), 2 pushed, 1 held for this digest');
     expect(email.text).toContain('Nick: Approve the fixture vendor credit of $0.00 for TEST-1?');
+  });
+});
+
+describe('push gate (build #1350): allowlist, batching, cap, urgent bypass, inbox', () => {
+  const T = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1'; // James-started thread
+  const W = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee2'; // a bot's chat with stopped wake chains and approved actions
+  const items = () => fetchMock.mock.calls.flatMap((c) => JSON.parse(c[1].body).items ?? []);
+  const batch = (at: number, urgent = 0) => db.prepare(
+    "INSERT INTO james_pushes (kind, payload_json, status, created_at, urgent) VALUES ('batch', '{}', 'sent', ?, ?)",
+  ).run(new Date(at).toISOString(), urgent);
+  const notice = (kind: string, text: string, data?: Record<string, unknown>) => link.systemNotice({ conversationId: W, text, kind, data });
+  beforeAll(async () => {
+    clock = Date.parse('2027-01-05T15:00:00Z'); // 10:00 ET
+    addConversation(T, 'James phone system');
+    addDoc(T, 'user', 'From James for Nick: build the phone system', new Date(clock).toISOString());
+    addConversation(W, 'Finn warehouse');
+    db.prepare('INSERT INTO bot_registrations (conversation_id, name, registered_by) VALUES (?, ?, 1)').run(W, 'FinnGate');
+    await link.tick();
+    await link.flush({ force: true });
+    db.prepare('DELETE FROM james_pushes').run();
+  });
+  beforeEach(() => { clock += PUSH_GAP_MS + 1; });
+
+  it('keeps build acks and progress with pending work in the inbox, and pushes the finished build', async () => {
+    veneerReply(T, 't-ack', 'Build #1348 queued at position 2. I will report when it is done.');
+    db.prepare(`INSERT INTO conversation_wakeups (id, conversation_id, wake_key, reason, scheduled_for, status)
+                VALUES ('gate-w1', ?, 'k', 'check later', ?, 'pending')`).run(T, new Date(clock + 3_600_000).toISOString());
+    veneerReply(T, 't-prog', 'Twilio number provisioned; wiring the IVR next.');
+    await settle();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT kind FROM james_push_events WHERE conversation_id = ? AND reason = 'reply' ORDER BY id").all(T))
+      .toEqual([{ kind: 'build_ack' }, { kind: 'progress' }]);
+    db.prepare("UPDATE conversation_wakeups SET status = 'delivered' WHERE id = 'gate-w1'").run();
+    const job = db.prepare("INSERT INTO build_queue (user_id, conversation_id, title, brief, status) VALUES (1, ?, 'Phone', 'b', 'running')").run(T);
+    veneerReply(T, 't-done', 'Build #1348 is done and committed; deployment pending a restart.');
+    await settle();
+    expect(items()).toEqual([expect.objectContaining({ kind: 'final_result', text: 'Build #1348 is done and committed; deployment pending a restart.' })]);
+    db.prepare("UPDATE build_queue SET status = 'done' WHERE id = ?").run(job.lastInsertRowid);
+  });
+
+  it('drops a repeat of the same item within 24 hours to the inbox', async () => {
+    veneerReply(T, 't-r1', 'Phone tree is live.');
+    await settle();
+    clock += PUSH_GAP_MS + 1;
+    veneerReply(T, 't-r2', 'Phone tree is live.');
+    await settle();
+    expect(items().map((i: { kind: string }) => i.kind)).toEqual(['final_result']);
+    expect(db.prepare("SELECT kind FROM james_push_events WHERE conversation_id = ? ORDER BY id DESC LIMIT 1").get(T)).toEqual({ kind: 'duplicate' });
+  });
+
+  it('never pushes a stopped wake chain or a slow approved action; pushes a blocked one urgently, unless Nick is active', async () => {
+    expect(await notice('wake_chain_stopped', 'Wake-up chain stopped after 3 runs.')).toMatchObject({ ok: true, push_id: null, status: 'inbox' });
+    expect(await notice('approved_action_stuck', 'Finn has not done it (open).', { state_before: 'open' })).toMatchObject({ status: 'inbox' });
+    expect(fetchMock).not.toHaveBeenCalled();
+    // Same notice again the same day: nothing new.
+    expect(await notice('wake_chain_stopped', 'Wake-up chain stopped after 3 runs.')).toMatchObject({ status: 'duplicate' });
+    // Blocked, and inside the batch window of a fresh push: still goes at once.
+    batch(clock - 60_000);
+    const blocked = await notice('approved_action_stuck', 'Finn is blocked: forklift down.', { state_before: 'blocked' });
+    expect(blocked).toMatchObject({ ok: true, status: 'sent' });
+    expect(items()).toEqual([expect.objectContaining({ kind: 'failure', urgent: true, system: 'approved_action_stuck' })]);
+    // Nick is on the floor working this chat: no push.
+    userTurn(W, 'w-nick', 'I am loading the Irvine pickup myself');
+    expect(await notice('approved_action_stuck', 'Finn is blocked: pallet missing.', { state_before: 'blocked' })).toMatchObject({ status: 'inbox' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('caps non-urgent pushes at 12 per ET day with one cap_reached item, and urgent bypasses the cap', async () => {
+    db.prepare('DELETE FROM james_pushes').run();
+    for (let i = 0; i < 11; i += 1) batch(clock - (i + 3) * 5 * 60_000);
+    // 11 earlier today (all after midnight ET): the next is the 12th and carries cap_reached.
+    veneerReply(T, 't-c1', 'Voicemail transcription works.');
+    await settle();
+    expect(items().map((i: { kind: string }) => i.kind)).toEqual(['final_result', 'cap_reached']);
+    clock += PUSH_GAP_MS + 1;
+    veneerReply(T, 't-c2', 'Call recording retention set to 30 days.');
+    await settle();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(db.prepare("SELECT kind, push_id FROM james_push_events WHERE conversation_id = ? ORDER BY id DESC LIMIT 1").get(T)).toEqual({ kind: 'capped', push_id: 0 });
+    // A break still goes at once, past the cap and inside the window.
+    expect(await notice('brock_relay_alert', 'Brock relay down: 3 events undelivered.')).toMatchObject({ status: 'sent' });
+    expect(items().at(-1)).toMatchObject({ kind: 'failure', urgent: true });
+  });
+
+  it('serves the inbox in the push item shape with a forward-only ack cursor', async () => {
+    const all = await (await api('/api/james/inbox?limit=200')).json();
+    expect(all.ok).toBe(true);
+    const kinds = all.items.map((i: { kind: string }) => i.kind);
+    expect(kinds).toEqual(expect.arrayContaining(['build_ack', 'progress', 'duplicate', 'wake_chain_stopped', 'approved_action_stuck', 'capped', 'final_result']));
+    expect(all.items.find((i: { kind: string }) => i.kind === 'build_ack')).toMatchObject({ pushed: false, no_reread: true, thread: { id: T } });
+    const firstAck = (db.prepare("SELECT MIN(id) AS id FROM james_push_events WHERE conversation_id = ? AND kind = 'build_ack'").get(T) as { id: number }).id;
+    const page = await (await api(`/api/james/inbox?since=${firstAck - 1}&limit=2&pushed=0&kinds=build_ack,progress`)).json();
+    expect(page.items.map((i: { kind: string }) => i.kind)).toEqual(['build_ack', 'progress']);
+    expect(page.more).toBe(false);
+    const ack = await (await api('/api/james/inbox/ack', { method: 'POST', body: JSON.stringify({ through: page.next_cursor }) })).json();
+    expect(ack).toMatchObject({ ok: true, acked_through: page.next_cursor });
+    await api('/api/james/inbox/ack', { method: 'POST', body: JSON.stringify({ through: 1 }) });
+    const after = await (await api('/api/james/inbox?kinds=build_ack,progress')).json();
+    expect(after).toMatchObject({ acked_through: page.next_cursor, items: [] });
+    expect((await api('/api/james/inbox?limit=0')).status).toBe(400);
+  });
+
+  it('drops a pending decision that was answered before the batch went out', async () => {
+    const D2 = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee3';
+    addConversation(D2, 'Bot decision chat');
+    db.prepare('INSERT INTO bot_registrations (conversation_id, name, registered_by) VALUES (?, ?, 1)').run(D2, 'GateBot');
+    await link.tick();
+    db.prepare("UPDATE james_threads SET started_by = 'bot', followed = 1 WHERE conversation_id = ?").run(D2);
+    db.prepare("DELETE FROM james_pushes WHERE kind = 'batch'").run();
+    batch(clock - 60_000); // a push just went out: the decision waits for the window
+    db.prepare(`INSERT INTO bot_decisions (id, conversation_id, source_key, proposal_key, proposal_json, assignee_id, created_at, updated_at)
+                VALUES ('dec-gate', ?, 'c', 'p', '{"question":"Reorder?"}', 1, ?, ?)`).run(D2, new Date(clock).toISOString(), new Date(clock).toISOString());
+    veneerReply(D2, 'd2-1', 'Raised a reorder decision.');
+    await settle();
+    expect(fetchMock).not.toHaveBeenCalled();
+    db.prepare("UPDATE bot_decisions SET state = 'decided' WHERE id = 'dec-gate'").run();
+    clock += PUSH_GAP_MS + 1;
+    await settle();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT kind, push_id FROM james_push_events WHERE conversation_id = ? AND reason = 'reply'").get(D2)).toEqual({ kind: 'stale', push_id: 0 });
   });
 });

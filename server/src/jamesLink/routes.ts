@@ -75,6 +75,13 @@ const ApprovedListQuery = z.object({
   thread_id: z.string().optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),
 });
+const InboxQuery = z.object({
+  since: z.coerce.number().int().min(0).optional(),
+  kinds: z.string().max(500).optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+  pushed: z.enum(['0', '1']).optional(),
+});
+const InboxAckBody = z.object({ through: z.number().int().min(0) });
 const CancelBody = z.object({ reason: z.string().trim().max(500).optional() }).optional();
 const NewThreadBody = z.object({
   project_id: z.string().trim().min(1),
@@ -310,13 +317,26 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
     }
   });
 
+  /** Pull side of the push gate: everything decided since a cursor, in the push item shape. */
+  router.get('/inbox', (req, res) => {
+    const q = InboxQuery.safeParse(req.query);
+    if (!q.success) { res.status(400).json({ ok: false, error: 'since (event id), kinds (comma list), limit 1-200, pushed=0|1 are optional' }); return; }
+    const kinds = q.data.kinds?.split(',').map((k) => k.trim()).filter(Boolean);
+    res.json({ ok: true, ...link.inbox({ since: q.data.since, kinds, limit: q.data.limit, includePushed: q.data.pushed === undefined ? undefined : q.data.pushed === '1' }) });
+  });
+  router.post('/inbox/ack', (req, res) => {
+    const body = InboxAckBody.safeParse(req.body);
+    if (!body.success) { res.status(400).json({ ok: false, error: 'through (event id) is required' }); return; }
+    res.json({ ok: true, ...link.ackInbox(body.data.through) });
+  });
+
   /** Push a test update for one thread now, optionally forcing the webhook-failure email path. */
   router.post('/test-push', (req, res) => {
     const body = TestBody.safeParse(req.body);
     const id = body.success ? resolveThreadId(db, body.data.thread_id) : null;
     const thread = id ? getThread(db, id) : undefined;
     if (!body.success || !id || !thread) { res.status(400).json({ ok: false, error: 'thread_id of an existing thread is required' }); return; }
-    link.enqueue(id, 'test', thread.turn, { simulate_webhook_failure: !!body.data.simulate_webhook_failure });
+    link.enqueue(id, 'test', thread.turn, { simulate_webhook_failure: !!body.data.simulate_webhook_failure, text: 'Test push requested by James.' }, { kind: 'test', urgent: true, gate: 'push' });
     void link.flush().then(() => {
       const push = db.prepare('SELECT id, status, attempts, emailed_to, last_error FROM james_pushes WHERE conversation_id = ? ORDER BY id DESC LIMIT 1').get(id);
       res.json({ ok: true, push });

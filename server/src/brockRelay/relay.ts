@@ -98,7 +98,7 @@ type P = {
   images?: { label: string; sha256?: string }[];
   evidence_items?: EvidenceItem[];
   case_timeline?: unknown[];
-  as_of?: { ticket_id?: string; orders?: { order_number: string }[] };
+  as_of?: { captured_at?: string; ticket_id?: string; orders?: { order_number: string }[] };
   shopify_order?: { number?: string } | null;
   message_delivery?: { payload: { channel: string; recipients: string[]; subject: string; body: string; customer: string; ticket: string; attachments?: { name: string; reference: string; sha256?: string }[] } };
 };
@@ -151,7 +151,13 @@ export function cardAttachments(db: Database.Database, d: Decision, sign: (claim
   return { attachments: out.slice(0, MAX_ATTACHMENTS), truncated: out.length > MAX_ATTACHMENTS };
 }
 
-export function buildCard(db: Database.Database, d: Decision, settings: RelaySettings, nowMs: number) {
+/**
+ * The self-contained part of a needs-Nick card that needs no signed file
+ * links: question, options with exact values, recommendation, consequence,
+ * deadline, verified facts with their source, orders and customer. Shared by
+ * the Brock card and the James push payload (v2).
+ */
+export function decisionBrief(db: Database.Database, d: Decision) {
   const p = JSON.parse(d.proposal_json) as P;
   const dx = d as Decision & { cs_ticket_id?: string | null; task_id?: string | null };
   const bot = db.prepare('SELECT name FROM bot_registrations WHERE conversation_id=?').get(d.conversation_id) as { name: string } | undefined;
@@ -161,6 +167,29 @@ export function buildCard(db: Database.Database, d: Decision, settings: RelaySet
   const customerName = ticket?.customer_name || p.message_delivery?.payload.customer || null;
   const customer = customerName || ticket?.customer_email || ticket?.customer_phone
     ? { name: customerName, email: ticket?.customer_email || null, phone: ticket?.customer_phone || null } : null;
+  const raisedAt = iso(d.updated_at);
+  const asOf = p.as_of?.captured_at ?? raisedAt;
+  const evidence = [...(p.evidence_items ?? [])].filter((e) => e.text && (e.kind === 'record' || e.kind === 'message'));
+  const options = (p.choices ?? defaultDecisionChoices).map((c) => ({
+    id: c.id, label: c.label, description: ('description' in c ? c.description : undefined) ?? null, action: c.action,
+    value: ('answer' in c ? c.answer : undefined) ?? null, recommended: Boolean('recommended' in c && c.recommended),
+  }));
+  return {
+    p, bot, task, ticket, orders, customer, raisedAt, evidence, options,
+    decision_id: d.id,
+    version: d.version,
+    question: p.question,
+    title: p.review_summary?.action_title ?? null,
+    recommendation: p.recommendation,
+    recommended_option: options.find((o) => o.recommended)?.id ?? null,
+    consequence: p.consequence,
+    deadline: p.deadline ?? null,
+    facts: evidence.map((e) => ({ label: e.label, text: clip(e.text, 600), source: e.source.system, as_of: asOf })),
+  };
+}
+
+export function buildCard(db: Database.Database, d: Decision, settings: RelaySettings, nowMs: number) {
+  const { p, bot, task, ticket, orders, customer, evidence, options } = decisionBrief(db, d);
   const exp = nowMs + FILE_URL_TTL_MS;
   const sign = (c: Omit<FileClaims, 'd' | 'v' | 'exp'>) => ({
     url: `${settings.publicBase}/api/james/brock/files/${signFileToken(settings.secret, { ...c, d: d.id, v: d.version, exp })}`,
@@ -168,7 +197,6 @@ export function buildCard(db: Database.Database, d: Decision, settings: RelaySet
   });
   const { attachments, truncated } = cardAttachments(db, d, sign);
   const messages = ticket ? (db.prepare("SELECT * FROM cs_ticket_messages WHERE ticket_id=? AND direction<>'note' ORDER BY at DESC LIMIT ?").all(ticket.id, MAX_MESSAGES) as CsTicketMessageRow[]).reverse() : [];
-  const evidence = [...(p.evidence_items ?? [])].filter((e) => e.text && (e.kind === 'record' || e.kind === 'message'));
   const delivery = p.message_delivery?.payload;
   return {
     card_id: d.id,
@@ -190,10 +218,7 @@ export function buildCard(db: Database.Database, d: Decision, settings: RelaySet
     order_note: orders.length ? null : 'No order number on this card or its ticket.',
     title: p.review_summary?.action_title ?? null,
     question: p.question,
-    options: (p.choices ?? defaultDecisionChoices).map((c) => ({
-      id: c.id, label: c.label, description: ('description' in c ? c.description : undefined) ?? null, action: c.action,
-      value: ('answer' in c ? c.answer : undefined) ?? null, recommended: Boolean('recommended' in c && c.recommended),
-    })),
+    options,
     free_text_allowed: true,
     backstory: {
       recommendation: p.recommendation,

@@ -56,7 +56,11 @@ export function guessStartedBy(firstText: string | null | undefined, botOrigin: 
   return 'nick';
 }
 
-/** A message that mentions James early means James follows the thread. */
+/**
+ * Whether a message mentions James early. Since build #1350 a mention no
+ * longer makes James follow a thread (only POST /threads/{id}/follow, or James
+ * writing in it, does); kept for the one-time backfill and notify authority.
+ */
 export function mentionsJames(text: string | null | undefined): boolean {
   return JAMES_MENTION.test((text ?? '').slice(0, 400));
 }
@@ -121,7 +125,7 @@ export function ensureThread(
   db.prepare(
     `INSERT OR IGNORE INTO james_threads (conversation_id, started_by, started_by_source, followed, status, last_activity)
      VALUES (?, ?, 'live', ?, ?, ?)`,
-  ).run(conversationId, startedBy, mentionsJames(firstText) && !isRegisteredBotChat(db, conversationId) ? 1 : 0, conv.archived ? 'archived' : 'open', iso());
+  ).run(conversationId, startedBy, 0, conv.archived ? 'archived' : 'open', iso());
   return getThread(db, conversationId);
 }
 
@@ -176,9 +180,9 @@ export function stampMessage(db: Database.Database, input: StampInput, nowMs = D
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(input.conversationId, turn, input.direction, input.author, input.via, input.sourceRef, excerpt(input.text, LEDGER_TEXT_MAX), now);
     // James writing in a thread follows it, except a bot's standing chat: there only his own answer is pushed.
+    // A mention of James by someone else no longer follows (build #1350).
     const followed = thread.followed
-      || ((input.author === 'james' || (input.direction === 'to_veneer' && mentionsJames(input.text)))
-        && !isRegisteredBotChat(db, input.conversationId)) ? 1 : 0;
+      || (input.author === 'james' && !isRegisteredBotChat(db, input.conversationId)) ? 1 : 0;
     // A question only waits on James in a thread he started or follows.
     const asked = input.direction === 'from_veneer' && isJamesThread({ started_by: thread.started_by, followed }) && asksQuestion(input.text);
     let status: ThreadStatus = thread.status;

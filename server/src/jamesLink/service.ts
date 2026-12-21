@@ -7,25 +7,28 @@ import { moveConversationToProject } from '../conversations/moveToProject.js';
 import { pruneIdempotency } from './idempotency.js';
 import { classifyCheckTurn, openDecisions, threadContext, type CheckInfo, type CheckTurn } from './checks.js';
 import { ApprovedActions, type ApprovedActionInput } from './approvedActions.js';
+import { COALESCE_MS, DAILY_PUSH_CAP, isDuplicate, pushEligibility, type GateEvent, type GateResult } from './pushGate.js';
+import { decisionBrief } from '../brockRelay/relay.js';
+import type { Decision } from '../bots/service.js';
 import {
   JAMES_MARKER, ensureThread, excerpt, getState, getThread, iso, isJamesThread, listThreads, resolveThreadId, setState, setStatus,
   stampMessage, StaleTurnError, type ThreadRow,
 } from './registry.js';
 
 /**
- * Push side of the James link. Thread events become push reasons; only
- * actionable ones (a question waiting on James, a decision needing Nick, the
- * outcome of work James asked for, notify_james, James's test push) are POSTed,
- * batched to at most one webhook POST per thread per 15 minutes. Everything
- * else (quiet threads, progress replies in followed threads, email status
- * changes) is recorded as suppressed and summarized in the 8:30 AM ET daily
- * digest. A push whose two POSTs fail is held for that day's single digest
- * email, except a test push or a notify_james flagged urgent_for_nick, which
- * is emailed at once.
+ * Push side of the James link. Every thread event, system notice and
+ * notify_james goes through one allowlist gate (pushGate.ts). Allowed items
+ * are coalesced into one v2 webhook POST ('veneer.push', items[]) per 10
+ * minutes, at most 12 non-urgent POSTs per ET day (the 12th carries a
+ * cap_reached item). Urgent items (money, customer, phone, order, outage and
+ * anything that breaks) POST at once and never count against or wait on the
+ * cap. Everything else is an inbox row (GET /api/james/inbox) summarized in the
+ * 8:30 AM ET digest email. A push whose two POSTs fail is held for that day's
+ * digest email, except an urgent or test push, which is emailed at once.
  */
 
-export const PUSH_GAP_MS = 15 * 60_000;
-export const QUESTION_NUDGE_MS = 15 * 60_000;
+/** The batch window (kept under its old name for callers). */
+export const PUSH_GAP_MS = COALESCE_MS;
 export const QUIET_DAY_MS = 2 * 3_600_000;
 export const QUIET_NIGHT_MS = 12 * 3_600_000;
 export const AUTO_ARCHIVE_MS = 7 * 24 * 3_600_000;
@@ -35,13 +38,14 @@ const WEBHOOK_ESCALATE_MS = 2 * 3_600_000;
 export const ALERT_EMAILS = ['nicks@mail.grokbot.com', 'nick@elkhartrvparts.com'] as const;
 export const NICK_EMAIL = 'nick@elkhartrvparts.com';
 /** notify_james matters that may bypass the daily digest when the webhook fails. */
-export const URGENT_FOR_NICK = ['money', 'customer'] as const;
+export const URGENT_FOR_NICK = ['money', 'customer', 'phone', 'order', 'outage'] as const;
 export type UrgentForNick = (typeof URGENT_FOR_NICK)[number];
-/** Why a thread event is POSTed; null means recorded as suppressed. */
-export type Actionable = 'waiting_on_james' | 'needs_nick' | 'answers_james' | 'james_thread';
+const INBOX_MAX = 200;
 /** Per-event excerpt cap inside the digest, so a day of deferred pushes stays readable. */
 const DIGEST_EXCERPT_MAX = 600;
 const DIGEST_MAX_PUSHES = 150;
+/** Most recent lines per inbox kind in the digest email. */
+const DIGEST_KIND_LINES = 8;
 export const EMAIL_COMMAND_SENDERS = ['nicks@mail.grokbot.com', 'nick@elkhartrvparts.com'];
 const MAX_LIST = 50;
 
@@ -63,6 +67,8 @@ export interface JamesLinkDeps {
 }
 
 export type PushReason = 'reply' | 'question_unanswered' | 'quiet' | 'heartbeat' | 'status_changed' | 'test' | 'notify';
+
+interface EventRow { id: number; conversation_id: string | null; reason: PushReason; turn: number | null; detail_json: string; push_id: number | null; created_at: string; kind: string | null; dedupe_key: string | null; urgent: number; gate: string | null }
 
 /** How long a human's "tell James" direction stays usable for notify_james. */
 export const NOTIFY_AUTHORITY_MS = 24 * 3_600_000;
@@ -181,24 +187,18 @@ export class JamesLink {
         // A scheduled check (scheduled-task run, bot routine, wake-up) never answers James itself.
         const check = answersJames || turnMeta?.james ? null : classifyCheckTurn(this.db, conversationId, turnMeta);
         const forJames = isJamesThread(stamped.thread) || answersJames;
-        const needsNick = forJames ? this.newDecisionsNeedingNick(conversationId) : [];
-        const waitingOnJames = forJames && (stamped.asked || getThread(this.db, conversationId)?.status === 'waiting_on_james');
-        // A check pushes only when it needs action; everything else waits for the 8:30 AM ET digest.
-        const actionable: Actionable | null = !forJames ? null
-          : waitingOnJames ? 'waiting_on_james'
-            : needsNick.length ? 'needs_nick'
-              : check ? null
-                : answersJames ? 'answers_james'
-                  : stamped.thread.started_by === 'james' ? 'james_thread' : null;
-        if (check) this.closeStatusOnlyRun(conversationId, check, !!actionable);
-        if (!forJames) return;
-        // Progress and status-only replies in a followed thread are recorded, not POSTed.
-        this.enqueue(conversationId, 'reply', stamped.turn, {
-          author: 'veneer', asks_question: stamped.asked, excerpt: excerpt(last.markdown), answers_james: answersJames, actionable,
+        if (!forJames) { if (check) this.closeStatusOnlyRun(conversationId, check, false); return; }
+        const needsNick = this.newDecisionsNeedingNick(conversationId);
+        const gate = pushEligibility(this.db, {
+          source: 'reply', conversationId, thread: stamped.thread, answersJames, asked: stamped.asked, needsNick, check: !!check, text: last.markdown,
+        }, this.deps.now());
+        const verdict = this.enqueueGated(conversationId, 'reply', stamped.turn, {
+          author: 'veneer', asks_question: stamped.asked, excerpt: excerpt(last.markdown), answers_james: answersJames,
           ...(needsNick.length ? { needs_nick: needsNick } : {}),
           ...(check ? { check: { kind: check.kind, key: check.key, name: check.name, task_id: check.task_id, run_id: check.run_id } } : {}),
-        }, { suppressed: !actionable });
-        if (actionable) void this.flush();
+        }, gate);
+        if (check) this.closeStatusOnlyRun(conversationId, check, verdict.push);
+        if (verdict.push) void this.flush();
       }
     } catch (err) {
       this.log(`event handling failed for ${conversationId}: ${(err as Error).message}`);
@@ -220,10 +220,34 @@ export class JamesLink {
     setStatus(this.db, conversationId, 'done', this.deps.now());
   }
 
-  /** A suppressed event is recorded for the digest with push_id 0 and is never POSTed. */
-  enqueue(conversationId: string | null, reason: PushReason, turn: number | null, detail: Record<string, unknown> = {}, opts: { suppressed?: boolean } = {}) {
-    this.db.prepare('INSERT INTO james_push_events (conversation_id, reason, turn, detail_json, push_id, disposition, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(conversationId, reason, turn, JSON.stringify(detail), opts.suppressed ? 0 : null, opts.suppressed ? 'suppressed' : null, iso(this.deps.now()));
+  /**
+   * Record one event. A suppressed (inbox) event has push_id 0 and is never
+   * POSTed; a pending one (push_id NULL) waits for the next flush. Without a
+   * gate verdict the row has no kind (legacy callers: quiet, status_changed).
+   */
+  enqueue(conversationId: string | null, reason: PushReason, turn: number | null, detail: Record<string, unknown> = {},
+    opts: { suppressed?: boolean; kind?: string; dedupeKey?: string | null; urgent?: boolean; gate?: 'push' | 'inbox' } = {}): number {
+    const actionable = opts.gate === 'push' ? opts.kind ?? null : null;
+    return Number(this.db.prepare(
+      `INSERT INTO james_push_events (conversation_id, reason, turn, detail_json, push_id, disposition, created_at, kind, dedupe_key, urgent, gate)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      conversationId, reason, turn, JSON.stringify(opts.gate ? { ...detail, actionable } : detail),
+      opts.suppressed ? 0 : null, opts.suppressed ? 'suppressed' : null, iso(this.deps.now()),
+      opts.kind ?? null, opts.dedupeKey ?? null, opts.urgent ? 1 : 0, opts.gate ?? null,
+    ).lastInsertRowid);
+  }
+
+  /** Record an event with the gate's verdict; a push-eligible repeat within 24 hours becomes an inbox duplicate. */
+  private enqueueGated(conversationId: string | null, reason: PushReason, turn: number | null, detail: Record<string, unknown>, gate: GateResult) {
+    let verdict: GateResult = gate;
+    if (gate.push && !gate.urgent && isDuplicate(this.db, gate.dedupeKey, this.deps.now())) {
+      verdict = { push: false, kind: 'duplicate', urgent: false, dedupeKey: gate.dedupeKey, why: `same ${gate.kind} already pushed in the last 24 hours` };
+    }
+    const id = this.enqueue(conversationId, reason, turn, { ...detail, gate_why: verdict.why, ...(verdict.kind === 'duplicate' && gate.push ? { duplicate_of_kind: gate.kind } : {}) }, {
+      suppressed: !verdict.push, kind: verdict.kind, dedupeKey: verdict.dedupeKey, urgent: verdict.urgent, gate: verdict.push ? 'push' : 'inbox',
+    });
+    return { ...verdict, eventId: id };
   }
 
   /** Decisions in this chat waiting on Nick that no POSTed reply has carried yet. */
@@ -372,9 +396,7 @@ export class JamesLink {
     const now = this.deps.now();
     this.ticks += 1;
     this.syncNewConversations();
-    this.queueQuestionNudges(now);
     this.queueQuietThreads(now);
-    this.queueHeartbeat(now);
     await this.autoArchive(now);
     await this.approved.sweep().catch((err: Error) => this.log(`approved-action sweep failed: ${err.message}`));
     if (this.ticks % 60 === 1) pruneIdempotency(this.db, now);
@@ -406,17 +428,6 @@ export class JamesLink {
     ).all(...params) as ThreadRow[];
   }
 
-  private queueQuestionNudges(now: number) {
-    const due = this.jamesThreads(
-      "t.status = 'waiting_on_james' AND t.question_since IS NOT NULL AND t.question_since <= ? AND (t.question_pushed_at IS NULL OR t.question_pushed_at < t.question_since)",
-      iso(now - QUESTION_NUDGE_MS),
-    );
-    for (const t of due) {
-      this.enqueue(t.conversation_id, 'question_unanswered', t.turn, { waiting_since: t.question_since });
-      this.db.prepare('UPDATE james_threads SET question_pushed_at = ? WHERE conversation_id = ?').run(iso(now), t.conversation_id);
-    }
-  }
-
   private queueQuietThreads(now: number) {
     const threshold = quietThresholdMs(now);
     const due = this.jamesThreads(
@@ -425,18 +436,9 @@ export class JamesLink {
     );
     for (const t of due) {
       // Quiet is status only: recorded for the digest, not POSTed.
-      this.enqueue(t.conversation_id, 'quiet', t.turn, { quiet_since: t.last_activity, quiet_hours: threshold / 3_600_000 }, { suppressed: true });
+      this.enqueue(t.conversation_id, 'quiet', t.turn, { quiet_since: t.last_activity, quiet_hours: threshold / 3_600_000 }, { suppressed: true, kind: 'quiet', gate: 'inbox' });
       this.db.prepare('UPDATE james_threads SET quiet_pushed_at = ? WHERE conversation_id = ?').run(iso(now), t.conversation_id);
     }
-  }
-
-  private queueHeartbeat(now: number) {
-    const et = etClock(now);
-    const minutes = et.hour * 60 + et.minute;
-    if (minutes < 8 * 60 + 30 || minutes >= 12 * 60) return;
-    if (getState(this.db, 'heartbeat_date') === et.date) return;
-    setState(this.db, 'heartbeat_date', et.date);
-    this.enqueue(null, 'heartbeat', null, { date: et.date });
   }
 
   private async autoArchive(now: number) {
@@ -467,7 +469,7 @@ export class JamesLink {
           const changed = await this.changeStatus(id, parsed.command === 'CLOSE' ? 'close' : 'archive');
           result = changed.ok ? (parsed.command === 'CLOSE' ? 'closed' : 'archived') : changed.error;
           // James made this change himself; it is recorded, not POSTed back to him.
-          if (changed.ok) this.enqueue(id, 'status_changed', changed.thread.turn, { status: changed.thread.status, via: 'email', email_message_id: msg.messageId }, { suppressed: true });
+          if (changed.ok) this.enqueue(id, 'status_changed', changed.thread.turn, { status: changed.thread.status, via: 'email', email_message_id: msg.messageId }, { suppressed: true, kind: 'status_changed', gate: 'inbox' });
         }
         await this.deps.mailer.send(
           sender,
@@ -551,64 +553,64 @@ export class JamesLink {
     if (!stamped) return { ok: false, status: 404, error: 'thread_not_found' };
     // Never widen following as a side effect.
     this.db.prepare('UPDATE james_threads SET followed = ? WHERE conversation_id = ?').run(followedBefore, conversationId);
-    const event = { reason: 'notify' as const, turn: stamped.turn, created_at: now,
-      detail_json: JSON.stringify({
-        author: 'veneer', excerpt: excerpt(text), authority_turn: authorityTurn, idempotency_key: key,
-        ...(input.urgentForNick ? { urgent_for_nick: input.urgentForNick } : {}),
-      }) };
-    const payload = this.threadPayload(conversationId, [event])!;
-    const pushId = Number(this.db.prepare(
-      "INSERT INTO james_pushes (conversation_id, kind, payload_json, status, created_at) VALUES (?, 'thread', '{}', 'sending', ?)",
-    ).run(conversationId, now).lastInsertRowid);
-    payload.push_id = pushId;
-    this.db.transaction(() => {
-      this.db.prepare('UPDATE james_pushes SET payload_json = ? WHERE id = ?').run(JSON.stringify(payload), pushId);
-      this.db.prepare('INSERT INTO james_push_events (conversation_id, reason, turn, detail_json, push_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(conversationId, 'notify', stamped.turn, event.detail_json, pushId, now);
-      this.db.prepare('UPDATE james_notifications SET ledger_turn = ?, push_id = ? WHERE idempotency_key = ?').run(stamped.turn, pushId, key);
-    })();
-    await this.deliver(pushId, payload, { immediateEmail: !!input.urgentForNick });
+    // A human directed this send, so it goes now (not after the batch window); non-urgent still counts toward the daily cap.
+    const gate = pushEligibility(this.db, { source: 'notify', conversationId, urgent: !!input.urgentForNick, idempotencyKey: key }, this.deps.now());
+    const verdict = this.enqueueGated(conversationId, 'notify', stamped.turn, {
+      author: 'veneer', excerpt: excerpt(text), text, authority_turn: authorityTurn, idempotency_key: key,
+      ...(input.urgentForNick ? { urgent_for_nick: input.urgentForNick } : {}),
+    }, gate);
+    this.db.prepare('UPDATE james_notifications SET ledger_turn = ? WHERE idempotency_key = ?').run(stamped.turn, key);
+    if (verdict.push) await this.flush({ immediate: true });
+    const pushId = (this.db.prepare('SELECT push_id FROM james_push_events WHERE id = ?').get(verdict.eventId) as { push_id: number | null }).push_id;
+    if (pushId) this.db.prepare('UPDATE james_notifications SET push_id = ? WHERE idempotency_key = ?').run(pushId, key);
     const result = this.notification(conversationId, key);
+    if (result.ok && !pushId) return { ...result, replay: false, status: 'inbox' };
     return result.ok ? { ...result, replay: false } : result;
   }
 
   /**
-   * A Veneer-originated health notice (the Brock relay delivery alert) into a
-   * thread James owns. It needs no human authority turn: the alert rule itself
-   * was approved by Nick and James owns relay health. It is stamped into the
-   * thread's ledger as Veneer's latest message, so the thread waits on James,
-   * and delivered like notify (webhook now; digest email if it fails).
-   * `data` is structured detail James's side can read without parsing text.
+   * A Veneer-originated notice (Brock relay health, a stopped wake-up chain, a
+   * stuck approved action) into a thread. It needs no human authority turn. It
+   * is stamped into the thread's ledger once per kind, text and ET day, then
+   * goes through the push gate: wake_chain_stopped and a slow (not blocked)
+   * approved action are inbox only; a blocked action or a break is urgent and
+   * POSTed at once (emailed at once if the webhook fails). `data` is
+   * structured detail James's side can read without parsing text.
    */
   async systemNotice(input: { conversationId: string; text: string; kind: string; data?: Record<string, unknown> }): Promise<{ ok: boolean; push_id: number | null; status: string; last_error: string | null }> {
     const { conversationId } = input;
     const text = input.text.trim();
-    const now = iso(this.deps.now());
     const followedBefore = getThread(this.db, conversationId)?.followed ?? 0;
+    const contentRef = crypto.createHash('sha256').update(text).digest('hex').slice(0, 24);
     const stamped = stampMessage(this.db, {
-      conversationId, direction: 'from_veneer', author: 'veneer', via: 'notify_james', sourceRef: `system:${input.kind}:${now}`, text,
+      conversationId, direction: 'from_veneer', author: 'veneer', via: 'notify_james', sourceRef: `system:${input.kind}:${etClock(this.deps.now()).date}:${contentRef}`, text,
     }, this.deps.now());
     if (!stamped) return { ok: false, push_id: null, status: 'thread_not_found', last_error: null };
+    // The same notice already went into this thread today: nothing new to record or send.
+    if (!stamped.inserted) return { ok: true, push_id: null, status: 'duplicate', last_error: null };
     this.db.prepare('UPDATE james_threads SET followed = ? WHERE conversation_id = ?').run(followedBefore, conversationId);
-    const event = { reason: 'notify' as const, turn: stamped.turn, created_at: now,
-      detail_json: JSON.stringify({ author: 'veneer', excerpt: excerpt(text), text, system: input.kind, ...(input.data ? { data: input.data } : {}) }) };
-    const payload = this.threadPayload(conversationId, [event])!;
-    const pushId = Number(this.db.prepare(
-      "INSERT INTO james_pushes (conversation_id, kind, payload_json, status, created_at) VALUES (?, 'thread', '{}', 'sending', ?)",
-    ).run(conversationId, now).lastInsertRowid);
-    payload.push_id = pushId;
-    this.db.transaction(() => {
-      this.db.prepare('UPDATE james_pushes SET payload_json = ? WHERE id = ?').run(JSON.stringify(payload), pushId);
-      this.db.prepare('INSERT INTO james_push_events (conversation_id, reason, turn, detail_json, push_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(conversationId, 'notify', stamped.turn, event.detail_json, pushId, now);
-    })();
-    await this.deliver(pushId, payload, {});
-    const push = this.db.prepare('SELECT status, last_error FROM james_pushes WHERE id = ?').get(pushId) as { status: string; last_error: string | null };
-    return { ok: true, push_id: pushId, status: push.status, last_error: push.last_error };
+    const gate = pushEligibility(this.db, { source: 'system', conversationId, systemKind: input.kind, data: input.data, text }, this.deps.now());
+    const verdict = this.enqueueGated(conversationId, 'notify', stamped.turn, {
+      author: 'veneer', excerpt: excerpt(text), text, system: input.kind, ...(input.data ? { data: input.data } : {}),
+    }, gate);
+    if (!verdict.push) return { ok: true, push_id: null, status: 'inbox', last_error: null };
+    await this.flush({ immediate: verdict.urgent });
+    const row = this.db.prepare('SELECT push_id FROM james_push_events WHERE id = ?').get(verdict.eventId) as { push_id: number | null };
+    if (!row.push_id) return { ok: true, push_id: null, status: row.push_id === 0 ? 'inbox' : 'queued', last_error: null };
+    const push = this.db.prepare('SELECT status, last_error FROM james_pushes WHERE id = ?').get(row.push_id) as { status: string; last_error: string | null };
+    return { ok: true, push_id: row.push_id, status: push.status, last_error: push.last_error };
   }
 
   // ── Delivery ──────────────────────────────────────────────────────────────
-  flush(options: { force?: boolean; simulateWebhookFailure?: boolean } = {}): Promise<void> {
+  /**
+   * Send what the gate allowed. Urgent items (or `force`, a test push) go at
+   * once with everything else pending. Otherwise one batch per 10 minutes
+   * (`immediate` skips the wait for a human-directed notify), at most
+   * DAILY_PUSH_CAP non-urgent POSTs per ET day; past the cap items stay in the
+   * inbox. Stale items (decision answered, James already replied) are dropped
+   * to the inbox before sending.
+   */
+  flush(options: { force?: boolean; immediate?: boolean; simulateWebhookFailure?: boolean } = {}): Promise<void> {
     const run = async () => {
       if (this.flushing) await this.flushing.catch(() => undefined);
       const job = this.flushOnce(options);
@@ -618,66 +620,177 @@ export class JamesLink {
     return run();
   }
 
-  private async flushOnce(options: { force?: boolean; simulateWebhookFailure?: boolean }) {
-    const pending = this.db.prepare(
-      'SELECT DISTINCT conversation_id FROM james_push_events WHERE push_id IS NULL',
-    ).all() as { conversation_id: string | null }[];
-    const now = this.deps.now();
-    for (const { conversation_id: id } of pending) {
-      const last = this.db.prepare(
-        "SELECT MAX(created_at) AS at FROM james_pushes WHERE conversation_id IS ? AND kind <> 'escalation'",
-      ).get(id) as { at: string | null };
-      const forced = options.force || !!this.db.prepare(
-        "SELECT 1 FROM james_push_events WHERE push_id IS NULL AND conversation_id IS ? AND reason IN ('test', 'heartbeat')",
-      ).get(id);
-      if (!forced && last.at && Date.parse(last.at) > now - PUSH_GAP_MS) continue;
-      const events = this.db.prepare(
-        'SELECT id, reason, turn, detail_json, created_at FROM james_push_events WHERE push_id IS NULL AND conversation_id IS ? ORDER BY id',
-      ).all(id) as { id: number; reason: PushReason; turn: number | null; detail_json: string; created_at: string }[];
-      if (!events.length) continue;
-      const since = getState(this.db, 'digest_since') ?? iso(now - 24 * 3_600_000);
-      const payload = id === null ? this.heartbeatPayload(now, since) : this.threadPayload(id, events);
-      if (!payload) {
-        this.db.prepare(`UPDATE james_push_events SET push_id = 0 WHERE id IN (${events.map(() => '?').join(',')})`).run(...events.map((e) => e.id));
-        continue;
-      }
-      const pushId = Number(this.db.prepare(
-        "INSERT INTO james_pushes (conversation_id, kind, payload_json, status, created_at) VALUES (?, ?, '{}', 'sending', ?)",
-      ).run(id, id === null ? 'heartbeat' : 'thread', iso(now)).lastInsertRowid);
-      payload.push_id = pushId;
-      this.db.prepare('UPDATE james_pushes SET payload_json = ? WHERE id = ?').run(JSON.stringify(payload), pushId);
-      this.db.prepare(`UPDATE james_push_events SET push_id = ? WHERE id IN (${events.map(() => '?').join(',')})`).run(pushId, ...events.map((e) => e.id));
-      if (id === null) setState(this.db, 'digest_since', String(payload.sent_at));
-      const test = events.some((e) => e.reason === 'test');
-      await this.deliver(pushId, payload, {
-        simulateFailure: options.simulateWebhookFailure || events.some((e) => e.reason === 'test' && JSON.parse(e.detail_json).simulate_webhook_failure === true),
-        // James's own test push exercises the email fallback at once.
-        immediateEmail: test,
-      });
-    }
+  private toInbox(ids: number[], kind: 'stale' | 'capped', why: string) {
+    if (!ids.length) return;
+    const update = this.db.prepare(
+      `UPDATE james_push_events SET push_id = 0, disposition = 'suppressed', kind = ?, gate = 'inbox', urgent = 0,
+              detail_json = json_set(detail_json, '$.gate_why', ?, '$.actionable', NULL) WHERE id = ? AND push_id IS NULL`,
+    );
+    this.db.transaction(() => { for (const id of ids) update.run(kind, why, id); })();
   }
 
-  private threadPayload(id: string, events: { reason: PushReason; turn: number | null; detail_json: string; created_at: string }[]) {
-    const thread = getThread(this.db, id);
-    if (!thread) return null;
-    const origin = this.deps.publicOrigin?.replace(/\/$/, '') ?? '';
+  /** A pending item that no longer needs James: the decision was answered, or he already replied in the thread. */
+  private staleReason(e: EventRow): string | null {
+    if (!e.conversation_id) return null;
+    const detail = JSON.parse(e.detail_json) as { needs_nick?: string[] };
+    if (e.kind === 'decision_for_nick' && detail.needs_nick?.length) {
+      const open = detail.needs_nick.filter((id) => this.db.prepare("SELECT 1 FROM bot_decisions WHERE id = ? AND state = 'needs_input'").get(id));
+      if (!open.length) return 'the decision was answered before the push went out';
+    }
+    if ((e.kind === 'question_for_james' || e.kind === 'final_result') && e.turn !== null) {
+      const replied = this.db.prepare("SELECT 1 FROM james_thread_messages WHERE conversation_id = ? AND author = 'james' AND turn > ? LIMIT 1").get(e.conversation_id, e.turn);
+      if (replied) return 'James already replied in this thread';
+    }
+    return null;
+  }
+
+  private nonUrgentBatchesToday(now: number): { count: number; last: string | null } {
+    const today = etClock(now).date;
+    const rows = this.db.prepare(
+      "SELECT created_at FROM james_pushes WHERE kind = 'batch' AND urgent = 0 AND created_at >= ? ORDER BY created_at, id",
+    ).all(iso(now - 26 * 3_600_000)) as { created_at: string }[];
+    const todays = rows.filter((r) => etClock(Date.parse(r.created_at)).date === today);
+    return { count: todays.length, last: rows.at(-1)?.created_at ?? null };
+  }
+
+  private async flushOnce(options: { force?: boolean; immediate?: boolean; simulateWebhookFailure?: boolean }) {
+    const now = this.deps.now();
+    let pending = this.db.prepare('SELECT * FROM james_push_events WHERE push_id IS NULL ORDER BY id').all() as EventRow[];
+    if (!pending.length) return;
+    // Rows with no thread left are dropped.
+    const orphan = pending.filter((e) => e.conversation_id && !getThread(this.db, e.conversation_id));
+    if (orphan.length) this.db.prepare(`UPDATE james_push_events SET push_id = 0 WHERE id IN (${orphan.map(() => '?').join(',')})`).run(...orphan.map((e) => e.id));
+    pending = pending.filter((e) => !orphan.includes(e));
+    for (const e of pending) {
+      const why = this.staleReason(e);
+      if (why) this.toInbox([e.id], 'stale', why);
+    }
+    pending = this.db.prepare('SELECT * FROM james_push_events WHERE push_id IS NULL ORDER BY id').all() as EventRow[];
+    if (!pending.length) return;
+    const test = pending.some((e) => e.reason === 'test');
+    const urgent = test || options.force || pending.some((e) => e.urgent === 1);
+    let capReached = false;
+    if (!urgent) {
+      const { count, last } = this.nonUrgentBatchesToday(now);
+      if (count >= DAILY_PUSH_CAP) {
+        this.toInbox(pending.map((e) => e.id), 'capped', `daily cap of ${DAILY_PUSH_CAP} non-urgent pushes reached`);
+        return;
+      }
+      if (!options.immediate && last && Date.parse(last) > now - COALESCE_MS) return;
+      capReached = count === DAILY_PUSH_CAP - 1;
+    }
+    const threads = [...new Set(pending.map((e) => e.conversation_id))];
+    const pushId = Number(this.db.prepare(
+      "INSERT INTO james_pushes (conversation_id, kind, payload_json, status, created_at, urgent, item_count) VALUES (?, 'batch', '{}', 'sending', ?, ?, ?)",
+    ).run(threads.length === 1 ? threads[0] : null, iso(now), urgent ? 1 : 0, pending.length).lastInsertRowid);
+    const payload = this.batchPayload(pushId, pending, { urgent: !!urgent, capReached, now });
+    this.db.transaction(() => {
+      this.db.prepare('UPDATE james_pushes SET payload_json = ? WHERE id = ?').run(JSON.stringify(payload), pushId);
+      this.db.prepare(`UPDATE james_push_events SET push_id = ? WHERE id IN (${pending.map(() => '?').join(',')})`).run(pushId, ...pending.map((e) => e.id));
+    })();
+    await this.deliver(pushId, payload, {
+      simulateFailure: options.simulateWebhookFailure || pending.some((e) => e.reason === 'test' && JSON.parse(e.detail_json).simulate_webhook_failure === true),
+      // Urgent items and James's own test push are emailed at once if the webhook fails; never held for the morning digest.
+      immediateEmail: !!urgent,
+    });
+  }
+
+  /** The v2 webhook body: one POST, every item self-contained. */
+  private batchPayload(pushId: number, events: EventRow[], opts: { urgent: boolean; capReached: boolean; now: number }) {
+    const items = events.map((e) => this.item(e, true));
+    if (opts.capReached) {
+      items.push({
+        kind: 'cap_reached', event_id: null, dedupe_key: null, urgent: false, created_at: iso(opts.now), thread: null,
+        text: `This is the ${DAILY_PUSH_CAP}th non-urgent push today (ET). Further non-urgent items wait in the inbox (GET /api/james/inbox) and the 8:30 AM ET digest until midnight ET; urgent items still push at once.`,
+        no_reread: true,
+      } as unknown as ReturnType<JamesLink['item']>);
+    }
     return {
-      type: 'veneer.thread_update',
-      version: 1,
-      push_id: 0,
-      sent_at: iso(this.deps.now()),
-      reasons: [...new Set(events.map((e) => e.reason))],
-      thread: this.summary(thread),
-      events: events.map((e) => ({ reason: e.reason, turn: e.turn, at: e.created_at, ...JSON.parse(e.detail_json) })),
-      context: threadContext(this.db, id, this.checkOf(id, events)),
-      reply_with: {
-        method: 'POST',
-        url: `${origin}/api/james/threads/${id}/reply`,
-        body: { expected_turn: thread.turn, text: '<your reply>' },
-        close: `${origin}/api/james/threads/${id}/close`,
-        archive: `${origin}/api/james/threads/${id}/archive`,
-      },
+      type: 'veneer.push',
+      version: 2,
+      push_id: pushId,
+      sent_at: iso(opts.now),
+      urgent: opts.urgent,
+      items,
+      inbox_url: `${this.origin()}/api/james/inbox`,
     } as Record<string, unknown> & { push_id: number };
+  }
+
+  private origin() { return this.deps.publicOrigin?.replace(/\/$/, '') ?? ''; }
+
+  /**
+   * One self-contained item: what happened, the exact question and options
+   * with values, verified facts with source and as_of, orders, customer, and a
+   * ready reply call, so James needs no re-read. Built fresh at send/read time.
+   */
+  item(e: EventRow, pushed: boolean) {
+    const detail = JSON.parse(e.detail_json) as Record<string, unknown> & {
+      excerpt?: string; text?: string; needs_nick?: string[]; system?: string; data?: Record<string, unknown>; gate_why?: string;
+      urgent_for_nick?: string; check?: Record<string, unknown>;
+    };
+    const thread = e.conversation_id ? getThread(this.db, e.conversation_id) : undefined;
+    const origin = this.origin();
+    const base = {
+      kind: e.kind ?? e.reason,
+      event_id: e.id,
+      dedupe_key: e.dedupe_key,
+      urgent: e.urgent === 1,
+      pushed,
+      created_at: e.created_at,
+      why: detail.gate_why ?? null,
+      thread: thread ? { id: thread.conversation_id, title: thread.title ?? '(untitled)', started_by: thread.started_by, status: thread.status, turn: thread.turn, url: this.threadUrl(thread.conversation_id) } : null,
+      text: detail.text ?? detail.excerpt ?? null,
+      turn: e.turn,
+      system: detail.system ?? null,
+      data: detail.data ?? null,
+      urgent_for_nick: detail.urgent_for_nick ?? null,
+      check: detail.check ?? null,
+      question: null as string | null,
+      options: [] as Array<{ id: string; label: string; value: string | null; recommended: boolean; action?: string; description?: string | null }>,
+      recommended_option: null as string | null,
+      recommendation: null as string | null,
+      consequence: null as string | null,
+      deadline: null as string | null,
+      facts: [] as Array<{ label: string; text: string; source: string; as_of: string }>,
+      order_numbers: [] as string[],
+      customer: null as { name: string | null; email: string | null; phone: string | null } | null,
+      decisions: [] as Array<{ decision_id: string; version: number; question: string; bot: string | null }>,
+      context: thread ? threadContext(this.db, thread.conversation_id, this.checkOf(thread.conversation_id, [e])) : null,
+      reply: thread ? {
+        method: 'POST',
+        url: `${origin}/api/james/threads/${thread.conversation_id}/reply`,
+        body_template: { expected_turn: thread.turn, text: '<your reply, or Nick\'s choice with its exact value>' },
+        idempotency_key: `james-reply-${thread.conversation_id}-${thread.turn}`,
+      } : null,
+      no_reread: true,
+    };
+    if (e.kind === 'decision_for_nick' || detail.needs_nick?.length) {
+      const get = this.db.prepare('SELECT * FROM bot_decisions WHERE id = ?');
+      for (const id of detail.needs_nick ?? []) {
+        const d = get.get(id) as Decision | undefined;
+        if (!d) continue;
+        try {
+          const brief = decisionBrief(this.db, d);
+          base.decisions.push({ decision_id: d.id, version: d.version, question: brief.question, bot: brief.bot?.name ?? null });
+          if (base.question === null) {
+            base.question = brief.question;
+            base.options = brief.options.map((o) => ({ id: o.id, label: o.label, value: o.value, recommended: o.recommended, action: o.action, description: o.description }));
+            base.recommended_option = brief.recommended_option;
+            base.recommendation = brief.recommendation;
+            base.consequence = brief.consequence;
+            base.deadline = brief.deadline;
+            base.facts = brief.facts;
+            base.order_numbers = brief.orders;
+            base.customer = brief.customer;
+          }
+        } catch (err) {
+          this.log(`decision brief failed for ${id}: ${(err as Error).message}`);
+        }
+      }
+    } else if ((e.kind === 'question_for_james') && base.text) {
+      base.question = base.text;
+    }
+    return base;
   }
 
   /** The check behind a batch of events, with its schedule and purpose, or null when none came from a check. */
@@ -887,32 +1000,72 @@ export class JamesLink {
     ).catch((err: Error) => this.log(`escalation email failed: ${err.message}`));
   }
 
+  // ── Inbox (pull) ─────────────────────────────────────────────────────────
   /**
-   * The one daily email, after today's 8:30 AM ET heartbeat has finished. It is
-   * sent only when something was held back (pushes whose webhook failed,
-   * including the heartbeat itself); a day where the webhook delivered
-   * everything gets no email. The date is claimed in james_link_state before
-   * the send, so a date is emailed at most once and an unclear send is never
-   * repeated.
+   * Everything the gate decided since `since` (an event id cursor; default:
+   * what James last acked), oldest first, in the same item shape as a push.
+   * Pushed items are included with pushed=true unless pushed=0.
+   */
+  inbox(opts: { since?: number; kinds?: string[]; limit?: number; includePushed?: boolean } = {}) {
+    const acked = Number(getState(this.db, 'inbox_acked_through') ?? 0);
+    const since = opts.since ?? acked;
+    const limit = Math.min(Math.max(opts.limit ?? 50, 1), INBOX_MAX);
+    const where = ['kind IS NOT NULL', 'id > ?', 'push_id IS NOT NULL'];
+    const params: unknown[] = [since];
+    if (opts.kinds?.length) { where.push(`kind IN (${opts.kinds.map(() => '?').join(',')})`); params.push(...opts.kinds); }
+    if (opts.includePushed === false) where.push('push_id = 0');
+    const rows = this.db.prepare(`SELECT * FROM james_push_events WHERE ${where.join(' AND ')} ORDER BY id LIMIT ?`).all(...params, limit + 1) as EventRow[];
+    const page = rows.slice(0, limit);
+    const counts = Object.fromEntries((this.db.prepare(
+      'SELECT kind, COUNT(*) AS n FROM james_push_events WHERE kind IS NOT NULL AND push_id = 0 AND id > ? GROUP BY kind ORDER BY kind',
+    ).all(acked) as { kind: string; n: number }[]).map((r) => [r.kind, r.n]));
+    return {
+      items: page.map((e) => this.item(e, (e.push_id ?? 0) > 0)),
+      next_cursor: page.at(-1)?.id ?? since,
+      more: rows.length > limit,
+      acked_through: acked,
+      unacked_inbox_by_kind: counts,
+    };
+  }
+
+  /** James read the inbox through this event id; the cursor only moves forward. */
+  ackInbox(through: number) {
+    const max = (this.db.prepare('SELECT COALESCE(MAX(id), 0) AS n FROM james_push_events').get() as { n: number }).n;
+    const next = Math.min(Math.max(Number(getState(this.db, 'inbox_acked_through') ?? 0), through), max);
+    setState(this.db, 'inbox_acked_through', String(next));
+    return { acked_through: next };
+  }
+
+  /**
+   * The one daily email at 8:30 AM ET (no webhook POST): the heartbeat
+   * summary, unacked inbox items since the last digest, and pushes whose
+   * webhook failed. Sent only when something is in it. The date is claimed in
+   * james_link_state before the send, so a date is emailed at most once and an
+   * unclear send is never repeated.
    */
   async maybeSendDigestEmail(now: number) {
     const et = etClock(now);
-    if (getState(this.db, 'heartbeat_date') !== et.date || getState(this.db, 'digest_email_date') === et.date) return;
-    const heartbeat = this.db.prepare(
-      "SELECT id, status, payload_json FROM james_pushes WHERE kind = 'heartbeat' AND json_extract(payload_json, '$.date') = ? ORDER BY id DESC LIMIT 1",
-    ).get(et.date) as { id: number; status: string; payload_json: string } | undefined;
-    if (!heartbeat || heartbeat.status === 'sending') return;
+    const minutes = et.hour * 60 + et.minute;
+    if (minutes < 8 * 60 + 30 || getState(this.db, 'digest_email_date') === et.date) return;
     setState(this.db, 'digest_email_date', et.date);
+    setState(this.db, 'heartbeat_date', et.date);
+    const since = getState(this.db, 'digest_since') ?? iso(now - 24 * 3_600_000);
+    const heartbeat = this.heartbeatPayload(now, since);
+    setState(this.db, 'digest_since', iso(now));
     const held = this.undeliveredPushes();
-    if (!held.length) { setState(this.db, 'digest_email_result', `${et.date} not_needed`); return; }
-    const { subject, text } = this.digestEmail(JSON.parse(heartbeat.payload_json), held.filter((p) => p.id !== heartbeat.id));
+    const acked = Number(getState(this.db, 'inbox_acked_through') ?? 0);
+    const inboxRows = this.db.prepare(
+      'SELECT * FROM james_push_events WHERE kind IS NOT NULL AND push_id = 0 AND id > ? AND created_at >= ? ORDER BY id',
+    ).all(acked, since) as EventRow[];
+    if (!held.length && !inboxRows.length) { setState(this.db, 'digest_email_result', `${et.date} not_needed`); return; }
+    const { subject, text } = this.digestEmail(heartbeat, held, inboxRows);
     const mark = this.db.prepare("UPDATE james_pushes SET status = ?, emailed_to = ?, digest_date = ?, last_error = COALESCE(?, last_error) WHERE id = ? AND status = 'deferred_digest'");
     const errors: string[] = [];
     for (const to of ALERT_EMAILS) {
       try {
         await this.deps.mailer.send(to, subject, text);
         this.db.transaction(() => { for (const p of held) mark.run('emailed', to, et.date, null, p.id); })();
-        setState(this.db, 'digest_email_result', `${et.date} sent to ${to} (${held.length} pushes)`);
+        setState(this.db, 'digest_email_result', `${et.date} sent to ${to} (${held.length} pushes, ${inboxRows.length} inbox items)`);
         return;
       } catch (err) {
         errors.push(`digest email to ${to}: ${(err as Error).message}`);
@@ -924,7 +1077,7 @@ export class JamesLink {
     this.log(`digest email for ${et.date} undeliverable: ${error}`);
   }
 
-  digestEmail(heartbeat: Record<string, unknown>, held: ReturnType<JamesLink['undeliveredPushes']>) {
+  digestEmail(heartbeat: Record<string, unknown>, held: ReturnType<JamesLink['undeliveredPushes']>, inboxRows: EventRow[] = []) {
     const date = String(heartbeat.date ?? '');
     const lines: string[] = [`Veneer daily digest for ${date} (since ${String(heartbeat.since ?? '')}).`, '', `Counts: ${JSON.stringify(heartbeat.counts)}`, ''];
     for (const key of ['waiting_on_james', 'waiting_on_veneer', 'open'] as const) {
@@ -953,12 +1106,31 @@ export class JamesLink {
       }
       lines.push('');
     }
+    if (inboxRows.length) {
+      const byKind = new Map<string, EventRow[]>();
+      for (const e of inboxRows) byKind.set(e.kind ?? e.reason, [...(byKind.get(e.kind ?? e.reason) ?? []), e]);
+      lines.push(`Inbox, not pushed (${inboxRows.length}; full items at GET /api/james/inbox):`);
+      for (const [kind, rows] of [...byKind.entries()].sort((a, b) => b[1].length - a[1].length)) {
+        lines.push(`  ${kind} (${rows.length}):`);
+        for (const e of rows.slice(-DIGEST_KIND_LINES)) {
+          const d = JSON.parse(e.detail_json) as { excerpt?: string };
+          const title = e.conversation_id ? getThread(this.db, e.conversation_id)?.title ?? '(untitled)' : '';
+          lines.push(`    ${e.created_at.slice(0, 16).replace('T', ' ')}Z · ${title} · ${excerpt((d.excerpt ?? '').replace(/\s+/g, ' '), 200)}`);
+        }
+        if (rows.length > DIGEST_KIND_LINES) lines.push(`    …and ${rows.length - DIGEST_KIND_LINES} earlier`);
+      }
+      lines.push('');
+    }
     lines.push(`Not delivered to the webhook (${held.length}):`, '');
     for (const p of held.slice(0, DIGEST_MAX_PUSHES)) {
       const thread = p.payload.thread as ReturnType<JamesLink['summary']> | undefined;
       lines.push(`— push ${p.id} · ${p.created_at} · ${p.reasons.join(', ')}${thread ? ` · thread ${thread.thread_id} turn ${thread.turn} · ${thread.title}` : ` · ${p.kind}`}`);
       for (const e of (p.payload.events as Array<Record<string, unknown>> | undefined) ?? []) {
         if (typeof e.excerpt === 'string') lines.push(e.excerpt.length > DIGEST_EXCERPT_MAX ? `${e.excerpt.slice(0, DIGEST_EXCERPT_MAX)}…` : e.excerpt);
+      }
+      for (const it of (p.payload.items as Array<{ kind: string; thread: { id: string; title: string } | null; text: string | null; question: string | null }> | undefined) ?? []) {
+        const body = it.question ?? it.text ?? '';
+        lines.push(`  [${it.kind}]${it.thread ? ` ${it.thread.title} (${it.thread.id})` : ''}: ${body.length > DIGEST_EXCERPT_MAX ? `${body.slice(0, DIGEST_EXCERPT_MAX)}…` : body}`);
       }
       const ctx = p.payload.context as ReturnType<typeof threadContext> | undefined;
       if (ctx?.how_we_got_here.opener) lines.push(`How we got here: ${excerpt(ctx.how_we_got_here.opener.replace(/\s+/g, ' '), 300)}`);
@@ -975,7 +1147,20 @@ export class JamesLink {
     const thread = payload.thread as ReturnType<JamesLink['summary']> | undefined;
     const lines: string[] = [];
     let subject: string;
-    if (thread) {
+    const items = payload.items as Array<ReturnType<JamesLink['item']>> | undefined;
+    if (items) {
+      const first = items.find((i) => i.thread);
+      subject = `[VENEER${payload.urgent ? ' URGENT' : ''}${first?.thread ? ` thread ${first.thread.id}` : ''}] ${first?.thread?.title ?? `${items.length} item(s)`}`;
+      for (const it of items) {
+        lines.push(`— ${it.kind}${it.urgent ? ' (urgent)' : ''}${it.thread ? ` · ${it.thread.title} · thread ${it.thread.id} turn ${it.thread.turn}` : ''}`);
+        if (it.question) lines.push(`Question: ${it.question}`);
+        for (const o of it.options ?? []) lines.push(`  ${o.recommended ? '*' : '-'} ${o.label}${o.value ? `: ${o.value}` : ''}`);
+        if (it.text && it.text !== it.question) lines.push(it.text);
+        if (it.thread?.url) lines.push(`Open: ${it.thread.url}`);
+        lines.push('');
+      }
+      lines.push('Reply via the James API with each thread\'s expected_turn, or reply to this email with CLOSE or ARCHIVE then the thread id as the first line.');
+    } else if (thread) {
       subject = `[VENEER thread ${thread.thread_id}] ${thread.title}`;
       lines.push(
         `Thread: ${thread.title}`,

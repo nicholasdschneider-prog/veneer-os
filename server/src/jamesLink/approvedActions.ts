@@ -9,8 +9,11 @@ import { iso } from './registry.js';
  *
  * - no progress for 15 minutes, or the bot reports a blocker, re-wakes the
  *   bot once with the approval quoted;
- * - still not done 15 minutes after that (or blocked again), James gets
- *   exactly one push through the James link, and nothing else is sent;
+ * - still not done 15 minutes after that (or blocked again), James is told
+ *   exactly once through the James link, and nothing else is sent. Since
+ *   build #1350 the push gate makes that an urgent push only when the bot
+ *   reported it blocked and Nick has not worked in that chat for 2 hours;
+ *   otherwise it waits in James's inbox;
  * - done needs confirmation evidence and the ticket note the bot logged, read
  *   back. A ticket owned inside Veneer must also have a note on it.
  */
