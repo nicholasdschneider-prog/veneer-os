@@ -414,6 +414,20 @@ const TOOLS: ToolDef[] = [
     },
   },
   {
+    name: 'report_to_james',
+    description:
+      'From a run of one of THIS bot\'s own routines that is set to report to James (save_bot_routine report_to_james true, set only when the owner or James relaying the owner asked), tell James what the routine found: something broken, a failed or nearly failed call with its root cause and the fix already underway, or a watched reply that needs Nick. Refused outside such a run. Send one self-contained message (what happened, verified facts with sources, what you already did, what Nick must decide), with a stable idempotency_key; a retry with the same key and text sends nothing. Set urgent_for_nick (money, customer, phone, order or outage) when something broke that Nick must see now: it reaches James at once, skipping his batching and daily cap. Without it the report joins James\'s next batch. Quiet runs report nothing. Read it back with read_james_notification.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'The self-contained report for James.' },
+        idempotency_key: { type: 'string', description: 'Stable key, 8-200 printable characters, for example tess-voice-20261222-call-3f2a.' },
+        urgent_for_nick: { type: 'string', enum: ['money', 'customer', 'phone', 'order', 'outage'], description: 'Only for a money, customer, phone or order failure, or an outage, that Nick must see now.' },
+      },
+      required: ['text', 'idempotency_key'],
+    },
+  },
+  {
     name: 'read_james_notification',
     description: 'Read back a notify_james send from this chat by its idempotency_key: push_id, status (sending, sent, deferred_digest, emailed or failed), attempts, emailed_to and last_error. Never sends.',
     inputSchema: {
@@ -1403,6 +1417,13 @@ async function callTool(
       const result = await callApi('/api/james-notify', {
         method: 'POST',
         body: JSON.stringify({ text: args.text, ...(args.authority_turn === undefined ? {} : { authority_turn: Number(args.authority_turn) }), idempotency_key: args.idempotency_key, ...(args.urgent_for_nick === undefined ? {} : { urgent_for_nick: args.urgent_for_nick }) }),
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    }
+    if (name === 'report_to_james') {
+      const result = await callApi('/api/james-notify/report', {
+        method: 'POST',
+        body: JSON.stringify({ text: args.text, idempotency_key: args.idempotency_key, ...(args.urgent_for_nick === undefined ? {} : { urgent_for_nick: args.urgent_for_nick }) }),
       });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }

@@ -973,3 +973,89 @@ describe('push gate (build #1350): allowlist, batching, cap, urgent bypass, inbo
     expect(db.prepare("SELECT kind, push_id FROM james_push_events WHERE conversation_id = ? AND reason = 'reply'").get(D2)).toEqual({ kind: 'stale', push_id: 0 });
   });
 });
+
+describe('report_to_james (build #1351): routine runs set to report to James', () => {
+  const TB = 'ffffffff-ffff-4fff-8fff-fffffffffff1'; // a bot with reporting routines
+  const OB = 'ffffffff-ffff-4fff-8fff-fffffffffff2'; // another bot
+  let rBase: string;
+  let rServer: Server;
+  const items = () => fetchMock.mock.calls.flatMap((c) => JSON.parse(c[1].body).items ?? []);
+  const report = (agent: string, body: Record<string, unknown>) => fetch(`${rBase}/api/james-notify/report`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-test-agent': agent }, body: JSON.stringify(body),
+  });
+  const routine = (id: string, chat: string, flag: number, enabled = 1) => db.prepare(
+    `INSERT INTO bot_routines (id, conversation_id, created_by, name, instructions, kind, schedule_json, timezone, enabled, report_to_james)
+     VALUES (?, ?, 1, ?, 'watch', 'schedule', '{"type":"daily","time":"10:00"}', 'America/New_York', ?, ?)`,
+  ).run(id, chat, `Routine ${id}`, enabled, flag);
+  let n = 0;
+  function routineRun(chat: string, routineId: string) {
+    n += 1;
+    db.prepare(`INSERT INTO conversation_wakeups (id, conversation_id, wake_key, reason, scheduled_for, status, delivered_at)
+                VALUES (?, ?, ?, 'Run your routine', ?, 'delivered', ?)`)
+      .run(`rw-${n}`, chat, `bot-routine:${routineId}:occ-${n}`, new Date(clock).toISOString(), new Date(clock).toISOString());
+    link.onEvent(chat, { type: 'turn_started', turnId: `rt-${n}`, role: 'user', text: 'Run your routine', at: new Date(clock).toISOString(), via: 'web', origin: { kind: 'wakeup', from: chat, to: chat } });
+    return `rt-${n}`;
+  }
+  beforeAll(async () => {
+    clock = Date.parse('2027-01-06T15:00:00Z');
+    addConversation(TB, 'Tess standing chat');
+    addConversation(OB, 'Other bot');
+    db.prepare('INSERT INTO bot_registrations (conversation_id, name, registered_by) VALUES (?, ?, 1), (?, ?, 1)').run(TB, 'TessR', OB, 'OtherR');
+    routine('r-flag', TB, 1);
+    routine('r-plain', TB, 0);
+    routine('r-other', OB, 1);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.agentConversationId = req.get('x-test-agent') ?? undefined; next(); });
+    const { createJamesNotifyRouter } = await import('../src/jamesLink/notifyRoutes.js');
+    app.use('/api/james-notify', createJamesNotifyRouter(() => link));
+    await new Promise<void>((resolve) => { rServer = app.listen(0, '127.0.0.1', resolve); });
+    rBase = `http://127.0.0.1:${(rServer.address() as AddressInfo).port}`;
+    await link.tick();
+    db.prepare('DELETE FROM james_pushes').run();
+  });
+  afterAll(() => { rServer?.close(); });
+  beforeEach(() => { clock += PUSH_GAP_MS + 1; });
+
+  it('is refused outside a flagged routine run of this bot', async () => {
+    userTurn(TB, 'tb-human', 'Please check the backlog');
+    let res = await report(TB, { text: 'x', idempotency_key: 'rep-ordinary-1' });
+    expect(res.status).toBe(403);
+    expect((await res.json()).error).toBe('not_a_reporting_routine');
+    routineRun(TB, 'r-plain');
+    res = await report(TB, { text: 'x', idempotency_key: 'rep-plain-01' });
+    expect((await res.json()).detail).toContain('not set to report to James');
+    routineRun(TB, 'r-other');
+    expect((await (await report(TB, { text: 'x', idempotency_key: 'rep-other-01' })).json()).detail).toContain('does not belong');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('pushes a report from a flagged run as a routine_alert, obeying the window, and replays by key', async () => {
+    routineRun(TB, 'r-flag');
+    const first = await (await report(TB, { text: 'Caller 574-555-0101 asked for a callback at 9:10 and got none; root cause: intake saved no callback task; fix in motion.', idempotency_key: 'rep-flag-0001' })).json();
+    expect(first).toMatchObject({ ok: true, status: 'sent' });
+    expect(items()).toEqual([expect.objectContaining({ kind: 'routine_alert', urgent: false, routine: expect.objectContaining({ id: 'r-flag', name: 'Routine r-flag' }), thread: expect.objectContaining({ id: TB }) })]);
+    expect((await (await report(TB, { text: 'Caller 574-555-0101 asked for a callback at 9:10 and got none; root cause: intake saved no callback task; fix in motion.', idempotency_key: 'rep-flag-0001' })).json())).toMatchObject({ replay: true, push_id: first.push_id });
+    expect((await report(TB, { text: 'changed', idempotency_key: 'rep-flag-0001' })).status).toBe(409);
+    // A second non-urgent report inside the window waits for the next batch.
+    clock += 60_000;
+    routineRun(TB, 'r-flag');
+    expect(await (await report(TB, { text: 'Second finding.', idempotency_key: 'rep-flag-0002' })).json()).toMatchObject({ status: 'queued', push_id: null });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getThread(db, TB)).toMatchObject({ followed: 0 });
+  });
+
+  it('sends an urgent report at once inside the window and past the daily cap', async () => {
+    await link.flush();
+    db.prepare('DELETE FROM james_pushes').run();
+    for (let i = 0; i < 12; i += 1) db.prepare("INSERT INTO james_pushes (kind, payload_json, status, created_at, urgent) VALUES ('batch', '{}', 'sent', ?, 0)").run(new Date(clock - (i + 1) * 60_000).toISOString());
+    fetchMock.mockClear();
+    routineRun(TB, 'r-flag');
+    const urgent = await (await report(TB, { text: 'Phone line down: 3 calls dropped at greeting since 9:40.', idempotency_key: 'rep-urgent-01', urgent_for_nick: 'phone' })).json();
+    expect(urgent).toMatchObject({ ok: true, status: 'sent' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const payload = JSON.parse(fetchMock.mock.calls[0]![1].body);
+    expect(payload.urgent).toBe(true);
+    expect(payload.items.at(-1)).toMatchObject({ kind: 'routine_alert', urgent: true, urgent_for_nick: 'phone' });
+  });
+});

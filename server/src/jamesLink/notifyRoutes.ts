@@ -16,6 +16,12 @@ const NotifyBody = z.object({
   urgent_for_nick: z.enum(URGENT_FOR_NICK).optional(),
 });
 
+const ReportBody = z.object({
+  text: z.string().trim().min(1).max(8_000),
+  idempotency_key: z.string().trim().regex(/^[\x21-\x7e]{8,200}$/),
+  urgent_for_nick: z.enum(URGENT_FOR_NICK).optional(),
+});
+
 export function createJamesNotifyRouter(getLink: () => JamesLink | null) {
   const router = express.Router();
   router.use((req, res, next) => {
@@ -30,6 +36,20 @@ export function createJamesNotifyRouter(getLink: () => JamesLink | null) {
       conversationId: req.agentConversationId!,
       text: body.data.text,
       authorityTurn: body.data.authority_turn,
+      idempotencyKey: body.data.idempotency_key,
+      urgentForNick: body.data.urgent_for_nick,
+    }).then((result) => {
+      if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
+      res.json(result);
+    }).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
+  });
+  /** report_to_james: only from a run of this chat's own routine that is set to report to James. */
+  router.post('/report', (req, res) => {
+    const body = ReportBody.safeParse(req.body);
+    if (!body.success) { res.status(400).json({ ok: false, error: 'text and idempotency_key (8-200 printable characters) are required; urgent_for_nick (money, customer, phone, order or outage) is optional' }); return; }
+    void getLink()!.reportToJames({
+      conversationId: req.agentConversationId!,
+      text: body.data.text,
       idempotencyKey: body.data.idempotency_key,
       urgentForNick: body.data.urgent_for_nick,
     }).then((result) => {

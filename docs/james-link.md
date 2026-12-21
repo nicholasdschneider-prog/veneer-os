@@ -24,7 +24,11 @@ decides every POST. Only these are pushed:
   ending, or a reply with no queued build, pending wake-up or open decision left); never a build queued/started ack;
 - `failure` (always urgent): an approved action the bot reported blocked while Nick has not worked in that chat for
   2 hours, a Brock relay outage or daily-check problem, any other system break;
-- `notify`: a human-directed `notify_james`; and James's own test pushes.
+- `notify`: a human-directed `notify_james`;
+- `routine_alert` (build #1351): `report_to_james` from a run of a bot routine that is set to report to James
+  (`save_bot_routine` `report_to_james: true`, only when Nick or James relaying him asked; migration 0207). The tool is
+  refused outside such a run (403 `not_a_reporting_routine`). `urgent_for_nick` makes it urgent; the item carries
+  `routine {id, name, schedule, timezone}`; and James's own test pushes.
 
 Everything else is an inbox row (`james_push_events` with `push_id = 0` and a `kind`): stopped wake-up chains, slow
 approved actions, progress and status replies, build acks, status-only scheduled checks, threads Nick started (he sees

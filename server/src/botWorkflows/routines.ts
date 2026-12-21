@@ -35,6 +35,8 @@ export const RoutineInput = z
     schedule: z.unknown().optional(),
     timezone: timezone.default('UTC'),
     enabled: z.boolean().default(false),
+    /** The owner (or James relaying the owner) asked this routine to report to James; omitted on update keeps the current value. */
+    report_to_james: z.boolean().optional(),
   })
   .strict();
 export interface Routine {
@@ -49,6 +51,7 @@ export interface Routine {
   timezone: string;
   enabled: number;
   next_run_at: string | null;
+  report_to_james: number;
 }
 export const EventInput = z
   .object({
@@ -135,8 +138,8 @@ export function saveRoutine(
   }
   db.transaction(() => {
     db.prepare(
-      `INSERT INTO bot_routines(id,conversation_id,created_by,name,instructions,kind,source,schedule_json,timezone,enabled,next_run_at)
- VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,instructions=excluded.instructions,kind=excluded.kind,source=excluded.source,schedule_json=excluded.schedule_json,timezone=excluded.timezone,enabled=excluded.enabled,next_run_at=excluded.next_run_at`,
+      `INSERT INTO bot_routines(id,conversation_id,created_by,name,instructions,kind,source,schedule_json,timezone,enabled,next_run_at,report_to_james)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,instructions=excluded.instructions,kind=excluded.kind,source=excluded.source,schedule_json=excluded.schedule_json,timezone=excluded.timezone,enabled=excluded.enabled,next_run_at=excluded.next_run_at,report_to_james=excluded.report_to_james`,
     ).run(
       id,
       c.id,
@@ -149,6 +152,7 @@ export function saveRoutine(
       p.timezone,
       Number(p.enabled),
       p.enabled ? next : null,
+      p.report_to_james === undefined ? (existing?.report_to_james ?? 0) : Number(p.report_to_james),
     );
     // Material rule edits invalidate pending deliveries, just like pausing.
     db.prepare(

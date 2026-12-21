@@ -72,6 +72,8 @@ interface EventRow { id: number; conversation_id: string | null; reason: PushRea
 
 /** How long a human's "tell James" direction stays usable for notify_james. */
 export const NOTIFY_AUTHORITY_MS = 24 * 3_600_000;
+/** report_to_james must come from a routine run delivered this recently. */
+export const REPORT_WINDOW_MS = 3 * 3_600_000;
 
 export type NotifyResult =
   | { ok: true; replay: boolean; idempotency_key: string; thread_id: string; authority_turn: number; ledger_turn: number | null; push_id: number | null; status: string; attempts: number; emailed_to: string | null; last_error: string | null }
@@ -569,6 +571,79 @@ export class JamesLink {
   }
 
   /**
+   * The routine whose run is the current turn in this chat, when that routine
+   * belongs to this chat, is enabled and is set to report to James. A turn the
+   * runner did not mark as a wake-up is refused; if the turn start was not seen
+   * (web restart mid-turn), the latest delivered bot-routine wake-up from the
+   * last 3 hours decides.
+   */
+  private reportingRoutine(conversationId: string): { ok: true; id: string; name: string; schedule: unknown; timezone: string | null } | { ok: false; detail: string } {
+    const meta = this.turnMeta.get(conversationId);
+    if (meta && (meta.james || meta.originKind !== 'wakeup')) return { ok: false, detail: 'The current turn is not a run of one of this bot\'s routines.' };
+    const wake = this.db.prepare(
+      "SELECT wake_key, delivered_at FROM conversation_wakeups WHERE conversation_id = ? AND status = 'delivered' ORDER BY delivered_at DESC, rowid DESC LIMIT 1",
+    ).get(conversationId) as { wake_key: string; delivered_at: string | null } | undefined;
+    const routineId = wake?.wake_key.match(/^bot-routine:([^:]+):/)?.[1];
+    if (!wake || !routineId) return { ok: false, detail: 'The current turn is not a run of one of this bot\'s routines.' };
+    const at = wake.delivered_at ? Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(wake.delivered_at) ? wake.delivered_at : `${wake.delivered_at.replace(' ', 'T')}Z`) : NaN;
+    if (!Number.isFinite(at) || at < this.deps.now() - REPORT_WINDOW_MS) return { ok: false, detail: 'The latest routine run here is more than 3 hours old.' };
+    const routine = this.db.prepare('SELECT id, conversation_id, name, schedule_json, timezone, enabled, report_to_james FROM bot_routines WHERE id = ?').get(routineId) as
+      { id: string; conversation_id: string; name: string; schedule_json: string | null; timezone: string | null; enabled: number; report_to_james: number } | undefined;
+    if (!routine || routine.conversation_id !== conversationId) return { ok: false, detail: 'The running routine does not belong to this bot.' };
+    if (!routine.enabled) return { ok: false, detail: `Routine "${routine.name}" is paused.` };
+    if (!routine.report_to_james) return { ok: false, detail: `Routine "${routine.name}" is not set to report to James (save_bot_routine report_to_james true, only when the owner or James relaying the owner asked).` };
+    let schedule: unknown = null;
+    try { schedule = routine.schedule_json ? JSON.parse(routine.schedule_json) : null; } catch { schedule = routine.schedule_json; }
+    return { ok: true, id: routine.id, name: routine.name, schedule, timezone: routine.timezone };
+  }
+
+  /**
+   * report_to_james (build #1351): what a routine run set to report to James
+   * found. Pushed as a routine_alert item; urgent_for_nick makes it urgent
+   * (POSTed at once past the batch window and daily cap, emailed at once if the
+   * webhook fails). Idempotent by key like notify_james; never follows.
+   */
+  async reportToJames(input: { conversationId: string; text: string; idempotencyKey: string; urgentForNick?: UrgentForNick }): Promise<NotifyResult> {
+    const { conversationId, idempotencyKey: key } = input;
+    const text = input.text.trim();
+    const textHash = crypto.createHash('sha256').update(text).digest('hex');
+    const existing = this.db.prepare('SELECT conversation_id, text_hash FROM james_notifications WHERE idempotency_key = ?').get(key) as
+      { conversation_id: string; text_hash: string } | undefined;
+    if (existing) {
+      if (existing.conversation_id !== conversationId || existing.text_hash !== textHash) {
+        return { ok: false, status: 409, error: 'idempotency_conflict', detail: 'This idempotency_key was already used with a different message or chat.' };
+      }
+      return this.notification(conversationId, key);
+    }
+    const routine = this.reportingRoutine(conversationId);
+    if (!routine.ok) return { ok: false, status: 403, error: 'not_a_reporting_routine', detail: routine.detail };
+    const claimed = this.db.prepare(
+      'INSERT OR IGNORE INTO james_notifications (idempotency_key, conversation_id, text_hash, authority_turn, created_at) VALUES (?, ?, ?, 0, ?)',
+    ).run(key, conversationId, textHash, iso(this.deps.now())).changes > 0;
+    if (!claimed) return this.reportToJames(input);
+    const followedBefore = getThread(this.db, conversationId)?.followed ?? 0;
+    const stamped = stampMessage(this.db, {
+      conversationId, direction: 'from_veneer', author: 'veneer', via: 'report_to_james', sourceRef: `report:${key}`, text,
+    }, this.deps.now());
+    if (!stamped) return { ok: false, status: 404, error: 'thread_not_found' };
+    this.db.prepare('UPDATE james_threads SET followed = ? WHERE conversation_id = ?').run(followedBefore, conversationId);
+    const gate = pushEligibility(this.db, { source: 'routine_report', conversationId, urgent: !!input.urgentForNick, idempotencyKey: key, routineId: routine.id }, this.deps.now());
+    const verdict = this.enqueueGated(conversationId, 'notify', stamped.turn, {
+      author: 'veneer', excerpt: excerpt(text), text, idempotency_key: key,
+      routine: { id: routine.id, name: routine.name, schedule: routine.schedule, timezone: routine.timezone },
+      ...(input.urgentForNick ? { urgent_for_nick: input.urgentForNick } : {}),
+    }, gate);
+    this.db.prepare('UPDATE james_notifications SET ledger_turn = ? WHERE idempotency_key = ?').run(stamped.turn, key);
+    // Urgent goes now; otherwise it joins the next batch (10-minute window, daily cap).
+    if (verdict.push) await this.flush({ immediate: verdict.urgent });
+    const row = this.db.prepare('SELECT push_id FROM james_push_events WHERE id = ?').get(verdict.eventId) as { push_id: number | null };
+    if (row.push_id) this.db.prepare('UPDATE james_notifications SET push_id = ? WHERE idempotency_key = ?').run(row.push_id, key);
+    const result = this.notification(conversationId, key);
+    if (result.ok && !row.push_id) return { ...result, replay: false, status: row.push_id === 0 ? 'inbox' : 'queued' };
+    return result.ok ? { ...result, replay: false } : result;
+  }
+
+  /**
    * A Veneer-originated notice (Brock relay health, a stopped wake-up chain, a
    * stuck approved action) into a thread. It needs no human authority turn. It
    * is stamped into the thread's ledger once per kind, text and ET day, then
@@ -726,7 +801,7 @@ export class JamesLink {
   item(e: EventRow, pushed: boolean) {
     const detail = JSON.parse(e.detail_json) as Record<string, unknown> & {
       excerpt?: string; text?: string; needs_nick?: string[]; system?: string; data?: Record<string, unknown>; gate_why?: string;
-      urgent_for_nick?: string; check?: Record<string, unknown>;
+      urgent_for_nick?: string; check?: Record<string, unknown>; routine?: Record<string, unknown>;
     };
     const thread = e.conversation_id ? getThread(this.db, e.conversation_id) : undefined;
     const origin = this.origin();
@@ -745,6 +820,7 @@ export class JamesLink {
       data: detail.data ?? null,
       urgent_for_nick: detail.urgent_for_nick ?? null,
       check: detail.check ?? null,
+      routine: detail.routine ?? null,
       question: null as string | null,
       options: [] as Array<{ id: string; label: string; value: string | null; recommended: boolean; action?: string; description?: string | null }>,
       recommended_option: null as string | null,

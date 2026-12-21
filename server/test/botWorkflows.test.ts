@@ -211,6 +211,14 @@ describe('Bot workflows', () => {
     scheduler.tick();
     expect(deliverWakeup).toHaveBeenCalledTimes(1);
   });
+  it('round-trips report_to_james and keeps it when an update omits it', () => {
+    const base = { name: 'Watch', instructions: 'Check the inbox', kind: 'schedule', schedule: { type: 'daily', time: '10:00' }, timezone: 'America/New_York', enabled: true };
+    const r = saveRoutine(db, user, 'a', { ...base, report_to_james: true });
+    expect(r.report_to_james).toBe(1);
+    expect(saveRoutine(db, user, 'a', { ...base, instructions: 'Check the inbox twice' }, r.id).report_to_james).toBe(1);
+    expect(saveRoutine(db, user, 'a', { ...base, report_to_james: false }, r.id).report_to_james).toBe(0);
+    expect(saveRoutine(db, user, 'a', { ...base, name: 'Plain' }).report_to_james).toBe(0);
+  });
   it('runs a one-shot routine once without losing its pending delivery authority', () => {
     const r = saveRoutine(db, user, 'a', {
       name: 'Once',
