@@ -1,3 +1,5 @@
+import { sharedWebOperationMetrics } from '../ops/webOperationMetrics.js';
+import { chatListSql, chatListTakesProject } from '../conversations/listQuery.js';
 import { purchaseTimingSetupRoutes } from '../bots/purchaseTimingRoutes.js';
 import { BUILD_REFUSAL, buildPassNotice, forwardBuildPass, heldBuildPass, isTechnicalConversation, mintBuildPass, requestMayMintBuildPass, requestMayStartBuild } from '../buildQueue/buildApproval.js';
 import { createJamesNotifyRouter } from '../jamesLink/notifyRoutes.js';
@@ -1380,71 +1382,24 @@ export function createApiRouter(ctx: AppContext): Router {
       // ?project=none → only unfiled chats; ?project=<id> → that project's chats;
       // absent → all. (Archived view ignores the filter — it shows everything.)
       const project = req.query.project === undefined ? null : String(req.query.project);
-      const where = ['archived = ?', 'side_chat_of IS NULL'];
-      const params: unknown[] = [archived];
-      where.push("(visibility = 'team' OR user_id = ?)");
-      where.push(businessScopeSql(req.user!, 'conversations'));
-      where.push(businessAgentSql(db, req.agentConversationId, 'conversations'));
-      params.push(req.user!.id);
-      if (!archived && project === 'none') {
-        // Automation project assignment controls its execution workspace; its
-        // actionable/important result still belongs in the top-level attention
-        // flow rather than being buried inside a collapsed project.
-        where.push("(project_id IS NULL OR channel = 'automation')");
-      } else if (!archived && project) {
-        where.push('project_id = ?');
-        where.push("channel <> 'automation'");
-        params.push(project);
-      }
-      // Routine automation executions live under their persistent Automation
-      // entity, not beside user-created chats. Surface only actionable runs and
-      // explicitly important results in the manual-chat timeline. Pinning affects
-      // the durable automation entity's position in the separate Chats section.
-      // Orphan automation chats (for example after deleting an old schedule)
-      // remain discoverable rather than becoming unreachable.
-      where.push(
-        `(channel <> 'automation'
-          OR NOT EXISTS (
-            SELECT 1 FROM scheduled_task_runs linked WHERE linked.conversation_id = conversations.id
-          )
-          OR EXISTS (
-            SELECT 1
-            FROM scheduled_task_runs r
-            WHERE r.conversation_id = conversations.id
-              AND (
-                (r.status IN ('needs_you','failed') AND r.id = (
-                  SELECT latest.id FROM scheduled_task_runs latest
-                  WHERE latest.scheduled_task_id = r.scheduled_task_id
-                  ORDER BY latest.started_at DESC, latest.rowid DESC LIMIT 1
-                ))
-                OR r.important = 1
-              )
-          ))`,
-      );
-      // Every list follows activity: loose chats keep the Today/This week
-      // sections useful, and inside a project the chat with the newest reply
-      // rises to the top so the owner can see who has answered.
-      const chronologicalOrder = 'last_active_at DESC, rowid DESC';
-      const rows = db
-        .prepare(
-          `SELECT ${conversationListColumns()},
-                  EXISTS (
-                    SELECT 1 FROM conversation_wakeups wake
-                    WHERE wake.conversation_id = conversations.id AND wake.status = 'pending'
-                  ) AS has_pending_wakeup
-             FROM conversations WHERE ${where.join(' AND ')}
-           ORDER BY (pin_order IS NULL), pin_order, ${chronologicalOrder}`,
-        )
-        .all(...params) as Array<Omit<ConversationRow, 'instruction_snapshot_json'> & { has_pending_wakeup: 0 | 1 }>;
-      const conversations = await Promise.all(
+      const list = { archived: archived === 1, project };
+      const metrics = sharedWebOperationMetrics();
+      const rows = metrics.measure('chat_list_query', () => db
+        .prepare(chatListSql({
+          ...list,
+          columns: conversationListColumns(),
+          scope: [businessScopeSql(req.user!, 'conversations'), businessAgentSql(db, req.agentConversationId, 'conversations')],
+        }))
+        .all(req.user!.id, ...(chatListTakesProject(list) ? [project] : []))) as Array<Omit<ConversationRow, 'instruction_snapshot_json'> & { has_pending_wakeup: 0 | 1 }>;
+      const conversations = await metrics.measureAsync('chat_list_views', () => Promise.all(
         (rows as Array<ConversationRow & { has_pending_wakeup: 0 | 1 }>).filter(row => sameBusiness(db, req.agentConversationId, row)).map((row) => conversationView(ctx, row, req.user!, row.has_pending_wakeup === 1)),
-      );
+      ));
       res.json({ ok: true, conversations });
     })().catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
   });
 
   router.get('/archived-conversations', (req, res) => {
-    void (async () => {
+    void sharedWebOperationMetrics().measureAsync('archived_list', async () => {
       applyChatAutoArchive(req.user!.id);
       const parsed = ArchivedConversationsQuerySchema.safeParse(req.query);
       if (!parsed.success) {
@@ -1565,7 +1520,7 @@ export function createApiRouter(ctx: AppContext): Router {
         ),
       );
       res.json({ ok: true, groups });
-    })().catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
+    }).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
   });
 
   // ── Projects (folders) ─────────────────────────────────────────────────────

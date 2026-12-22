@@ -1,3 +1,4 @@
+import { sharedWebOperationMetrics } from '../ops/webOperationMetrics.js';
 import { businessScopeSql, sameBusiness, businessAgentSql } from '../conversations/access.js';
 import express, { type Router } from 'express';
 import { z } from 'zod';
@@ -165,7 +166,7 @@ export function createRecentConversationsRouter(
   const router = express.Router();
 
   router.get('/', (req, res) => {
-    void (async () => {
+    void sharedWebOperationMetrics().measureAsync('recent_chats', async () => {
       const parsed = RecentConversationsQuerySchema.safeParse(req.query);
       if (!parsed.success) {
         res.status(400).json({ ok: false, error: 'Invalid recent-conversation query' });
@@ -260,7 +261,7 @@ export function createRecentConversationsRouter(
           hasMore: nextOffset !== null,
         },
       });
-    })().catch((error: Error) => res.status(500).json({ ok: false, error: error.message }));
+    }).catch((error: Error) => res.status(500).json({ ok: false, error: error.message }));
   });
 
   return router;

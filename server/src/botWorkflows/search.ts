@@ -84,10 +84,12 @@ export async function indexConversation(ctx: AppContext, c: Pick<ConversationRow
     )
     .run(c.id, c.last_active_at);
 }
+/** Runs every 5 seconds. It must stay answerable from idx_conversations_activity alone. */
+export const SEARCH_DUE_SQL = 'SELECT c.id,c.last_active_at FROM conversations c LEFT JOIN bot_search_progress p ON p.conversation_id=c.id WHERE p.conversation_id IS NULL OR p.indexed_activity_at<c.last_active_at ORDER BY c.last_active_at DESC LIMIT 4';
 export async function tickSearch(ctx: AppContext) {
   for (const c of ctx.db
     .prepare(
-      `SELECT c.id,c.last_active_at FROM conversations c LEFT JOIN bot_search_progress p ON p.conversation_id=c.id WHERE p.conversation_id IS NULL OR p.indexed_activity_at<c.last_active_at ORDER BY c.last_active_at DESC LIMIT 4`,
+      SEARCH_DUE_SQL,
     )
     .all() as Pick<ConversationRow, 'id' | 'last_active_at'>[]) {
     try {

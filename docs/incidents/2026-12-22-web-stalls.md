@@ -1,6 +1,6 @@
-# Web stalls of 3 to 6 seconds: cause and proposed fix (December 22, 2026)
+# Web stalls of 3 to 6 seconds: cause and fix (December 22, 2026)
 
-Read-only investigation, requested by Nick. Nothing in the product or live database was changed.
+Requested by Nick. The investigation was read-only; the fix below followed as build #1367.
 
 ## What happens
 
@@ -31,16 +31,30 @@ Each figure is from a fresh clone, so nothing was cached. Two rounds agreed.
 | Chat list | 3,264 / 3,227 ms | 10 / 10 ms | 11 to 13 ms |
 | Search indexing | 3,929 / 3,830 ms | 238 / 241 ms | 22 to 25 ms |
 
-## Proposed fix (not applied)
+## Fix (build #1367, approved by Nick December 22)
 
-1. A partial index for ordinary open chats:
-   `conversations(project_id, last_active_at DESC) WHERE archived=0 AND side_chat_of IS NULL AND channel<>'automation'`.
-   The list route binds `archived` as a parameter, so it must use a literal for SQLite to pick this index.
-2. A covering index for search indexing: `conversations(last_active_at DESC, id)`.
-3. Timing labels for the chat list and other unlabeled routes.
+Migration `0209_conversation_hot_indexes.sql` adds two indexes and changes no rows:
 
-Building both indexes took 3.2 s on the clone. They need a migration, so that restart also runs one
-foreign key check (about 90 s per service that applies a migration).
+1. `idx_conversations_open_list` holds the columns the chat list filters on, for open chats only. It
+   replaces the project-only index first proposed: that one left the unfiled list, also polled every
+   5 seconds, reading 2.7 to 3.3 s from disk. One index now serves every open list.
+2. `idx_conversations_activity` covers search indexing.
+
+The list route writes `archived = 0` as a literal, which SQLite needs before it will use the first
+index. The chat list, archived list and recent chats also report their timing now.
+
+Final timings on fresh clones, from disk. The rows returned were identical for all three users.
+
+| Query | Before | After |
+| --- | --- | --- |
+| Project chat list | 3,832 ms | 63 ms |
+| Unfiled chat list | 3,272 ms | 34 ms |
+| All open chats | 2,572 ms | 61 ms |
+| Search indexing | 4,064 ms | 310 ms |
+
+With 2,741 finished automation runs reopened on the clone, the open lists took 37 to 149 ms, so they
+stay fast if runs build up again. The archived list is unchanged at about 3 s from disk. It loads
+only when someone opens it.
 
 ## What is not proven
 
