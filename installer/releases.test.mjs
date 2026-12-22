@@ -129,7 +129,7 @@ test('only an approved restart or approved install moves a pointer', () => {
   const body = restart.slice(restart.indexOf('async function restart(service)'));
   // Activation sits after this service's own safety recheck and before it is signalled.
   assert.ok(body.indexOf('assertRunnerRestartSafe') < body.indexOf('activateRelease('));
-  assert.ok(body.indexOf('activateRelease(') < body.indexOf('const oldPid = livePid(service)'));
+  assert.ok(body.indexOf('activateRelease(') < body.indexOf("process.kill(oldPid, 'SIGTERM')"));
   const installer = fs.readFileSync(path.join(repo, 'installer', 'install-darwin.mjs'), 'utf8');
   assert.match(installer, /--activate-release deploys the current build[\s\S]*requires --maintenance-approved/);
   const cli = fs.readFileSync(path.join(repo, 'scripts', 'releases.mjs'), 'utf8');

@@ -124,6 +124,52 @@ describe('migrate', () => {
     db.close();
   });
 
+  const DANGLING = `
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES parent(id));
+    INSERT INTO child (id, parent_id) VALUES (1, 999);
+  `;
+
+  it('checks foreign keys once per batch and not at all when nothing is pending', () => {
+    const dir = makeMigrationsDir({
+      '0001_a.sql': 'CREATE TABLE a (id INTEGER PRIMARY KEY);',
+      '0002_b.sql': 'CREATE TABLE b (id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES a(id));',
+      '0003_c.sql': 'CREATE TABLE c (id INTEGER PRIMARY KEY);',
+    });
+    dirs.push(dir);
+    const db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    const pragma = vi.spyOn(db, 'pragma');
+    const checks = () => pragma.mock.calls.filter(([sql]) => sql === 'foreign_key_check').length;
+    migrate(db, dir);
+    expect(checks()).toBe(1);
+    migrate(db, dir);
+    expect(checks()).toBe(1);
+    db.close();
+  });
+
+  it('still catches a violation from any file in the batch', () => {
+    const dir = makeMigrationsDir({ '0001_bad.sql': DANGLING, '0002_fine.sql': 'CREATE TABLE other (id INTEGER);' });
+    dirs.push(dir);
+    const db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    expect(() => migrate(db, dir)).toThrow(/0001_bad\.sql, 0002_fine\.sql left foreign key violations/);
+    expect(db.pragma('foreign_keys', { simple: true })).toBe(1);
+    db.close();
+  });
+
+  it('checks files already committed when a later one fails, and keeps that first failure', () => {
+    const dir = makeMigrationsDir({ '0001_bad.sql': DANGLING, '0002_broken.sql': 'THIS IS NOT SQL;' });
+    dirs.push(dir);
+    const db = new Database(':memory:');
+    db.pragma('foreign_keys = ON');
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(() => migrate(db, dir)).toThrow(/syntax error/);
+    expect(error.mock.calls.flat().join(' ')).toMatch(/0001_bad\.sql left foreign key violations/);
+    error.mockRestore();
+    db.close();
+  });
+
   it('removes the retired Browser Use tables with a forward migration', () => {
     const db = new Database(':memory:');
     db.pragma('foreign_keys = ON');

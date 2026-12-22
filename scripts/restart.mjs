@@ -21,12 +21,23 @@
 // uses --release=<id>, e.g. the recorded previous release to roll back) and
 // moves each service's active pointer immediately before restarting that same
 // service. Nothing else moves a pointer, so a crash respawns the approved bytes.
+//
+// Outcomes (scripts/restart-outcome.mjs, docs/restart-outcomes.md). Exit codes:
+//   0  ready              every target answered its health check, and so did Veneer
+//   10 gated              refused before anything was signaled; safe to try again
+//   11 readiness pending  signaled; the replacement is alive but not healthy yet
+//   12 partial/unknown    some targets untouched or an effect is uncertain
+// Never repeat a run that ended 11, 12, 1 or by a signal: probe with --health-check.
+// Use scripts/restart-once.mjs instead of writing a waiter by hand.
 
 import fs from 'node:fs';
 import { inspectTunnel, inspectPublicEdge } from './tunnel-health.mjs';
 import { assertRunnerRestartSafe } from './restart-safety.mjs';
 import { activateRelease, activeEntry, activeRelease, launchdEntry, readRelease, SERVICE_LABEL, snapshotRelease, verifyRelease } from './releases.mjs';
+import { EXIT_CODE, overallOutcome, writeJsonAtomic } from './restart-outcome.mjs';
+import { ID_PATTERN, writeNotice } from './restart-notices.mjs';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,8 +53,16 @@ const appRoot = path.resolve(scriptsDir, '..');
 const serverPackage = path.join(appRoot, 'server', 'package.json');
 // How long to wait for the old process to exit, then for the supervisor to
 // bring a new one up. The drain itself is bounded at 10s inside the service.
-const EXIT_TIMEOUT_MS = 20_000;
-const RESPAWN_TIMEOUT_MS = 30_000;
+const timeoutMs = (name, fallback) => {
+  const value = Number(process.env[name]);
+  return Number.isInteger(value) && value > 0 ? value : fallback;
+};
+const EXIT_TIMEOUT_MS = timeoutMs('VP_RESTART_EXIT_TIMEOUT_MS', 20_000);
+const RESPAWN_TIMEOUT_MS = timeoutMs('VP_RESTART_RESPAWN_TIMEOUT_MS', 30_000);
+// A live replacement that is not answering yet is usually still starting: it runs
+// migrations before it listens or writes its pid file, which took over 90s on
+// 2026-12-22. Give it longer before calling its readiness pending.
+const READY_TIMEOUT_MS = timeoutMs('VP_RESTART_READY_TIMEOUT_MS', 180_000);
 
 const envFile = process.env.VP_ENV_FILE || path.join(os.homedir(), '.config', 'veneer-pro', 'env');
 
@@ -71,14 +90,62 @@ const maintenanceApproved = args.includes('--maintenance-approved');
 const maintenanceAction = args.includes('--stop') ? 'stop' : args.includes('--start') ? 'start' : null;
 if (args.includes('--stop') && args.includes('--start')) throw new Error('Choose --stop or --start, not both');
 const releaseArg = args.find((arg) => arg.startsWith('--release='))?.slice('--release='.length) ?? null;
-const requested = args.filter((arg) => !['--check', '--health-check', '--allow-active-turns', '--maintenance-approved', '--stop', '--start'].includes(arg) && !arg.startsWith('--release='));
+const optionValue = (name) => args.find((arg) => arg.startsWith(`${name}=`))?.slice(name.length + 1) || null;
+const resultFile = path.resolve(optionValue('--result') ?? path.join(dataDir, 'run', 'restart-last.json'));
+const runId = optionValue('--run-id') ?? crypto.randomUUID();
+const noticeChat = optionValue('--notice-chat');
+const noticeId = optionValue('--notice-id') ?? runId;
+if (noticeChat && (!ID_PATTERN.test(noticeChat) || !ID_PATTERN.test(noticeId))) {
+  console.error('--notice-chat and --notice-id take letters, digits, dashes and underscores');
+  process.exit(2);
+}
+const requested = args.filter((arg) => !['--check', '--health-check', '--allow-active-turns', '--maintenance-approved', '--stop', '--start'].includes(arg) && !/^--(?:release|result|run-id|notice-chat|notice-id)=/.test(arg));
 const unknown = requested.filter((name) => !ALL_SERVICES.includes(name));
 if (unknown.length) {
   console.error(`unknown service(s): ${unknown.join(', ')}`);
   console.error(`known services: ${ALL_SERVICES.join(', ')}`);
   process.exit(2);
 }
-const targets = requested.length ? requested : ALL_SERVICES;
+const targets = requested.length ? [...new Set(requested)] : ALL_SERVICES;
+
+// The machine-readable record of this run. It is on disk before the first effect,
+// so a run that dies halfway reads as unfinished with an effect, never as gated.
+const record = {
+  schema: 1, run_id: runId, pid: process.pid, phase: 'checking', started_at: new Date().toISOString(),
+  effect_at: null, finished_at: null, outcome: null, exit_code: null, targets, services: {}, health: null,
+};
+const saveRecord = () => writeJsonAtomic(resultFile, record);
+
+/** Call immediately before the first signal, pointer move or supervisor kick. */
+function beforeEffect(service, oldPid = null) {
+  record.services[service] = { state: 'in_progress', old_pid: oldPid };
+  if (record.effect_at) { saveRecord(); return; }
+  record.effect_at = new Date().toISOString();
+  record.phase = 'restarting';
+  try { saveRecord(); } catch (error) {
+    record.effect_at = null;
+    record.phase = 'checking';
+    throw new Error(`cannot record the restart before starting it: ${error.message}`);
+  }
+  notify('starting');
+}
+
+function notify(kind) {
+  if (!noticeChat || !record.effect_at) return;
+  try { writeNotice({ dataDir, id: noticeId, chat: noticeChat, kind, startedAt: record.effect_at }); }
+  catch (error) { console.error(`[restart] could not save the ${kind} notice: ${error.message}`); }
+}
+
+function finish(healthy = null) {
+  for (const service of targets) record.services[service] ??= { state: 'not_attempted', detail: 'left running as it was' };
+  const outcome = overallOutcome({ services: record.services, effectAt: record.effect_at, healthy });
+  Object.assign(record, { phase: 'finished', finished_at: new Date().toISOString(), health: healthy === null ? 'not_checked' : healthy ? 'healthy' : 'failed', outcome, exit_code: EXIT_CODE[outcome] });
+  notify(outcome === 'ready' ? 'recovered' : healthy === true ? 'partial' : 'down');
+  try { saveRecord(); } catch (error) { console.error(`[restart] could not save the result: ${error.message}`); }
+  for (const [service, { state, detail }] of Object.entries(record.services)) console.log(`[restart] ${service}: ${state.replaceAll('_', ' ')}${detail ? ` (${detail})` : ''}`);
+  console.log(`[restart] RESULT ${JSON.stringify(record)}`);
+  process.exit(record.exit_code);
+}
 
 const pidFile = (service) => path.join(dataDir, 'run', `${service}.pid`);
 
@@ -188,7 +255,7 @@ function pidCommand(pid) {
   }
 }
 
-function findServicePid(service) {
+function findServicePid(service, exclude = null) {
   const entry = serviceEntries[service];
   try {
     const rows = execFileSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' }).split('\n');
@@ -198,7 +265,7 @@ function findServicePid(service) {
       const pid = Number(match[1]);
       // Require a node invocation of the entry script, so a stray editor or
       // tail holding the path in its arguments is never signalled.
-      if (pid === process.pid || !entry.some((e) => match[2].includes(e)) || !/\bnode(\d*|\.exe)?\b/.test(match[2])) continue;
+      if (pid === process.pid || pid === exclude || !entry.some((e) => match[2].includes(e)) || !/\bnode(\d*|\.exe)?\b/.test(match[2])) continue;
       return pid;
     }
   } catch {
@@ -301,114 +368,102 @@ async function isHealthy(service) {
 // a checkout without the browser manager set up still restarts everything else.
 async function restartLaunchdService(service) {
   const label = LAUNCHD_SERVICES[service];
-  if (process.platform !== 'darwin') {
-    console.log(`[restart] ${service}: only launchd runs this service; nothing to do here`);
-    return true;
-  }
+  if (process.platform !== 'darwin') return { state: 'skipped', detail: 'only launchd runs this service' };
   const target = `gui/${process.getuid()}/${label}`;
   try {
     execFileSync('/bin/launchctl', ['print', target], { stdio: 'ignore' });
   } catch {
-    console.log(`[restart] ${service}: ${label} is not loaded; skipping`);
-    return true;
+    return { state: 'skipped', detail: `${label} is not loaded` };
   }
+  beforeEffect(service);
   try {
     execFileSync('/bin/launchctl', ['kickstart', '-k', target], { stdio: 'inherit' });
   } catch (err) {
-    console.error(`[restart] ${service}: could not kickstart ${label}: ${err.message}`);
-    return false;
+    return { state: 'unknown', detail: `could not kickstart ${label}: ${err.message}` };
   }
   if (!(await waitFor(() => isHealthy(service), RESPAWN_TIMEOUT_MS))) {
-    console.error(`[restart] ${service}: did not answer /health within ${RESPAWN_TIMEOUT_MS}ms`);
-    return false;
+    return { state: 'readiness_pending', detail: `did not answer /health within ${RESPAWN_TIMEOUT_MS}ms` };
   }
-  console.log(`[restart] ${service}: healthy`);
-  return true;
+  return { state: 'ready' };
 }
 
+/** Restart one service and say what is known about it now. Never throws after an effect. */
 async function restart(service) {
-  {
-    try { assertRunnerRestartSafe({ targets: [service], dataDir, serverPackage, allowActive, maintenanceApproved }); }
-    catch (error) { console.error(`[restart] blocked: ${error.message}`); return false; }
-  }
+  try { assertRunnerRestartSafe({ targets: [service], dataDir, serverPackage, allowActive, maintenanceApproved }); }
+  catch (error) { return { state: 'gated', detail: error.message }; }
   if (service in LAUNCHD_SERVICES) return restartLaunchdService(service);
+  const oldPid = livePid(service);
+  if (oldPid === null && readPid(service) === null && process.platform !== 'linux') {
+    return { state: 'not_running', detail: `no pid file at ${pidFile(service)} and no live process` };
+  }
   if (releaseMode.has(service)) {
     // Move this service's pointer only now, right before its own restart, so a
     // refused or skipped service never respawns onto a release nobody restarted.
+    beforeEffect(service, oldPid);
     try {
       const [change] = activateRelease({ dataDir, id: release.id, services: [service], maintenanceApproved, reason: `restart.mjs ${args.join(' ')}` });
       console.log(`[restart] ${service}: active release ${change.to}${change.changed ? ` (was ${change.from ?? 'none'})` : ' (unchanged)'}`);
       if (change.changed && change.from) console.log(`[restart] ${service}: roll back with: npm run restart -- --maintenance-approved --release=${change.from} ${service}`);
     } catch (error) {
-      console.error(`[restart] ${service}: release activation failed, not restarted: ${error.message}`);
-      return false;
+      return { state: 'unknown', detail: `release activation failed, not signaled: ${error.message}` };
     }
   }
-  const oldPid = livePid(service);
   if (oldPid === null) {
-    if (startMissingLinuxService(service)) {
-      const started = await waitFor(() => {
-        const pid = readPid(service);
-        return pid !== null && isRunning(pid);
-      }, RESPAWN_TIMEOUT_MS);
-      if (!started) {
-        console.error(`[restart] ${service}: new service unit did not create a pid file`);
-        return false;
-      }
-      if (!(await waitFor(() => isHealthy(service), RESPAWN_TIMEOUT_MS))) {
-        console.error(`[restart] ${service}: new service unit did not become healthy`);
-        return false;
-      }
-      console.log(`[restart] ${service}: enabled and healthy as pid ${readPid(service)}`);
-      return true;
-    }
     const filed = readPid(service);
-    if (filed !== null) {
-      console.error(`[restart] ${service}: stale pid ${filed} and no live process; waiting for the supervisor instead`);
-    } else {
-      console.error(`[restart] ${service}: no pid file at ${pidFile(service)} and no live process — is it running?`);
-      return false;
-    }
+    beforeEffect(service, oldPid);
+    if (startMissingLinuxService(service)) console.log(`[restart] ${service}: enabled its new service unit`);
+    else if (filed === null) return { state: 'not_running', detail: `no pid file at ${pidFile(service)} and no live process` };
+    else console.error(`[restart] ${service}: stale pid ${filed} and no live process; waiting for the supervisor instead`);
   } else {
+    beforeEffect(service, oldPid);
     console.log(`[restart] ${service}: draining pid ${oldPid}`);
     try {
       process.kill(oldPid, 'SIGTERM');
     } catch (err) {
-      console.error(`[restart] ${service}: could not signal ${oldPid}: ${err.message}`);
-      return false;
+      // ESRCH: it exited by itself, so its supervisor is already replacing it.
+      if (err.code !== 'ESRCH') return { state: 'unknown', old_pid: oldPid, detail: `could not signal ${oldPid}: ${err.message}` };
     }
     if (!(await waitFor(() => !isRunning(oldPid), EXIT_TIMEOUT_MS))) {
-      console.error(`[restart] ${service}: pid ${oldPid} still alive after ${EXIT_TIMEOUT_MS}ms`);
-      return false;
+      return { state: 'unknown', old_pid: oldPid, detail: `signaled, but pid ${oldPid} is still alive after ${EXIT_TIMEOUT_MS}ms` };
     }
   }
 
-  // The supervisor rewrites the pid file when the replacement boots.
-  const respawned = await waitFor(() => {
-    const pid = readPid(service);
-    return pid !== null && pid !== oldPid && isRunning(pid);
-  }, RESPAWN_TIMEOUT_MS);
-  if (!respawned) {
-    console.error(
-      `[restart] ${service}: no replacement within ${RESPAWN_TIMEOUT_MS}ms — check the supervisor ` +
-        '(systemd Restart=always / launchd KeepAlive) and the service logs',
-    );
-    return false;
+  // A replacement writes its pid file only once it is about to listen, so a slow
+  // start has no pid file yet. Look for the process itself as well.
+  let lastScan = 0;
+  const replacement = () => {
+    const filed = readPid(service);
+    if (filed !== null && filed !== oldPid && isRunning(filed)) return filed;
+    if (Date.now() - lastScan < 1_000) return null;
+    lastScan = Date.now();
+    return findServicePid(service, oldPid);
+  };
+  const healthyNow = async () => {
+    const filed = readPid(service);
+    return filed !== null && filed !== oldPid && isRunning(filed) && (await isHealthy(service));
+  };
+  let pid = null;
+  await waitFor(() => (pid = replacement()) !== null, RESPAWN_TIMEOUT_MS);
+  if (pid === null) {
+    return { state: 'unknown', old_pid: oldPid, detail: `signaled, and no replacement process appeared within ${RESPAWN_TIMEOUT_MS}ms; check the supervisor and the service log` };
   }
-  if (!(await waitFor(() => isHealthy(service), RESPAWN_TIMEOUT_MS))) {
-    console.error(`[restart] ${service}: replacement did not become healthy within ${RESPAWN_TIMEOUT_MS}ms`);
-    return false;
+  console.log(`[restart] ${service}: replacement pid ${pid} is running; waiting for it to answer`);
+  if (!(await waitFor(healthyNow, READY_TIMEOUT_MS))) {
+    lastScan = 0;
+    pid = replacement();
+    return pid === null
+      ? { state: 'unknown', old_pid: oldPid, detail: 'the replacement started and is gone again; check the service log' }
+      : { state: 'readiness_pending', old_pid: oldPid, pid, detail: `pid ${pid} is running but not healthy after ${READY_TIMEOUT_MS}ms` };
   }
+  pid = readPid(service);
   if (releaseMode.has(service) && ports[service] && ['veneer-pro', 'veneer-pro-runner'].includes(service)) {
     let running = null;
     try { running = (await (await fetch(`http://127.0.0.1:${ports[service]}/healthz`, { signal: AbortSignal.timeout(2_000) })).json()).release ?? null; } catch { /* reported below */ }
     if (running !== release.id) {
-      console.error(`[restart] ${service}: healthy, but it reports release ${running ?? 'none'} instead of ${release.id}; treat the deployment as unverified`);
-      return false;
+      return { state: 'unknown', old_pid: oldPid, pid, wrong_release: true, detail: `healthy, but it reports release ${running ?? 'none'} instead of ${release.id}` };
     }
   }
-  console.log(`[restart] ${service}: healthy as pid ${readPid(service)}${releaseMode.has(service) ? ` on release ${release.id}` : ''}`);
-  return true;
+  return { state: 'ready', old_pid: oldPid, pid, detail: `pid ${pid}${releaseMode.has(service) ? ` on release ${release.id}` : ''}` };
 }
 
 /**
@@ -524,10 +579,17 @@ if (checkOnly) {
   process.exit(0);
 }
 
+// On disk from the start, so a watcher can tell a live run from a dead one.
+saveRecord();
+
 // Check the entire plan before restarting even the web service. Recheck
 // each service immediately before signaling it, since new work can arrive meanwhile.
 try { assertRunnerRestartSafe({ targets, dataDir, serverPackage, allowActive, maintenanceApproved }); }
-catch (error) { console.error(`[restart] blocked: ${error.message}`); process.exit(1); }
+catch (error) {
+  console.error(`[restart] blocked: ${error.message}`);
+  for (const service of targets) record.services[service] = { state: 'gated', detail: 'refused before anything was signaled' };
+  finish();
+}
 // The release to activate: a named one (rollback) or a fresh snapshot of the
 // current build. Snapshotting activates nothing; pointers move per service below.
 let release = null;
@@ -542,9 +604,17 @@ if (releaseMode.size) {
   }
 }
 
-let failed = false;
+// Stop at the first service that is not ready. Restarting the runner behind a web
+// that will not come up would only widen the outage, so the rest stay as they are
+// and are reported as not attempted.
 for (const service of targets) {
-  if (!(await restart(service))) failed = true;
+  try { record.services[service] = await restart(service); }
+  catch (error) { record.services[service] = { ...record.services[service], state: record.effect_at ? 'unknown' : 'gated', detail: error.message }; }
+  const { state, detail } = record.services[service];
+  if (state === 'ready' || state === 'skipped') continue;
+  console.error(`[restart] ${service}: ${state.replaceAll('_', ' ')}: ${detail}`);
+  break;
 }
-if (!(await verifyConnectivity())) failed = true;
-process.exit(failed ? 1 : 0);
+// Nothing was touched: there is no deployment to verify.
+if (!record.effect_at && Object.values(record.services).some((s) => s.state === 'gated')) finish();
+finish(await verifyConnectivity());

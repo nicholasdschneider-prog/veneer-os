@@ -34,6 +34,7 @@ import { createApiRouter } from './routes/api.js';
 import { createComposioWebhookRouter } from './routes/composioWebhook.js';
 import { startJamesLink } from './jamesLink/index.js';
 import { startBrockRelay } from './brockRelay/index.js';
+import { startRestartNotices } from './ops/restartNotices.js';
 import { createAutoshipVerifierRouter } from './bots/verifierRoutes.js';
 import { attachWebSocket } from './channels/webSocket.js';
 import { attachSpeechToText } from './channels/speechToText.js';
@@ -217,6 +218,7 @@ app.use('/webhooks/bot-events', createBotEventsWebhook(ctx));
 const stopBotWorkflows = startBotWorkflows(ctx);
 const jamesLink = startJamesLink(ctx);
 const brockRelay = startBrockRelay(ctx);
+const restartNotices = startRestartNotices(ctx);
 app.get('/healthz', async (_req, res) => {
   try {
     const response = await fetch(`http://127.0.0.1:${config.runnerPort}/healthz`, {
@@ -353,6 +355,7 @@ const shutdown = createShutdown({
     stopBotWorkflows();
     jamesLink.stop();
     brockRelay.stop();
+    restartNotices.stop();
     doppler.stop();
     memoryProvisioner.stop();
       pageExpiry.close();
@@ -377,5 +380,10 @@ ctx.requestRestart = () => {
 };
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(sig, () => shutdown.drainAndExit(sig));
+  process.on(sig, () => {
+    // A restart saves its "restarting now" notice just before this signal. Post it
+    // while chat sockets are still open.
+    restartNotices.deliver();
+    shutdown.drainAndExit(sig);
+  });
 }

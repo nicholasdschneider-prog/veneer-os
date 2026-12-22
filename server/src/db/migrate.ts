@@ -113,6 +113,40 @@ function checkDrift(db: Database.Database, migrationsDir: string, files: string[
 }
 
 function applyPending(db: Database.Database, migrationsDir: string, pending: string[]): void {
+  // foreign_key_check reads every table with a foreign key, before this service
+  // can listen: about 90 seconds on an 8 GB database (2026-12-22). So check once
+  // after this process's last file, not after each one. It still proves that the
+  // state this boot leaves behind has no dangling references. The trade: a later
+  // file in the same batch now runs even if an earlier one left a violation.
+  const ranHere: string[] = [];
+  let failure: unknown;
+  try {
+    applyFiles(db, migrationsDir, pending, ranHere);
+  } catch (err) {
+    failure = err;
+  }
+  // Only a process that applied something checks. The others already waited on
+  // the lock and would just repeat the winner's work. Files committed before a
+  // later one failed are checked too, without hiding that first failure.
+  if (ranHere.length > 0) {
+    try {
+      assertNoDanglingReferences(db, ranHere);
+    } catch (err) {
+      if (failure === undefined) throw err;
+      console.error(`[migrate] ${(err as Error).message}`);
+    }
+  }
+  if (failure !== undefined) throw failure;
+}
+
+function assertNoDanglingReferences(db: Database.Database, files: string[]): void {
+  const violations = db.pragma('foreign_key_check') as unknown[];
+  if (violations.length > 0) {
+    throw new Error(`Migration ${files.join(', ')} left foreign key violations: ${JSON.stringify(violations)}`);
+  }
+}
+
+function applyFiles(db: Database.Database, migrationsDir: string, pending: string[], ranHere: string[]): void {
   const isApplied = db.prepare('SELECT 1 FROM migrations WHERE name = ?');
   for (const file of pending) {
     const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
@@ -122,11 +156,10 @@ function applyPending(db: Database.Database, migrationsDir: string, pending: str
     // pattern we disable FK enforcement around each migration. `PRAGMA
     // foreign_keys` is a no-op inside a transaction, so it must be toggled
     // outside the transaction, then restored (in finally, so an error can't
-    // leave FKs off). A post-migration foreign_key_check catches any migration
-    // that genuinely left dangling references.
+    // leave FKs off). applyPending's foreign_key_check catches any migration that
+    // genuinely left dangling references.
     const fkWasOn = db.pragma('foreign_keys', { simple: true }) === 1;
     db.pragma('foreign_keys = OFF');
-    let ranHere = false;
     try {
       // .immediate() = BEGIN IMMEDIATE: the write lock is held before the
       // isApplied check, so a process that queued here sees the winner's row
@@ -137,19 +170,9 @@ function applyPending(db: Database.Database, migrationsDir: string, pending: str
         db.prepare('INSERT INTO migrations (name, content_hash) VALUES (?, ?)').run(file, contentHash(sql));
         return true;
       });
-      ranHere = run.immediate() as boolean;
+      if (run.immediate()) ranHere.push(file);
     } finally {
       if (fkWasOn) db.pragma('foreign_keys = ON');
-    }
-    // Only the process that applied the file checks it. The others already
-    // waited on the lock and would just repeat the winner's work.
-    if (!ranHere) continue;
-    // With enforcement restored, verify the migration didn't leave dangling
-    // references; a genuinely broken migration is caught here rather than
-    // silently corrupting data.
-    const violations = db.pragma('foreign_key_check') as unknown[];
-    if (violations.length > 0) {
-      throw new Error(`Migration ${file} left foreign key violations: ${JSON.stringify(violations)}`);
     }
   }
 }
