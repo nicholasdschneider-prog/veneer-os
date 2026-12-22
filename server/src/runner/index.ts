@@ -27,6 +27,7 @@ import { createConversationWakeupScheduler } from '../scheduled/wakeups.js';
 import { createHuddleReconciler, createHuddleService } from '../huddles/service.js';
 import { createBuildQueueCoordinator } from '../buildQueue/coordinator.js';
 import { createShutdown } from '../shutdown.js';
+import { removeAbandonedHistoryTemps } from '../runtime/historyTemp.js';
 import { writePidFile } from '../servicePid.js';
 import { startResourceMonitor } from './resourceMonitor.js';
 import { createBackgroundAdmission } from './backgroundAdmission.js';
@@ -246,6 +247,9 @@ server.listen(config.runnerPort, '127.0.0.1', () => {
   // its own session files in the first place. Both are best effort.
   void transcriptArchive.sweep(conversationsForSweep(db));
   void ensureClaudeTranscriptRetention();
+  // A crash skips shutdown, so the copies of open chats it was serving are still on disk.
+  const abandoned = removeAbandonedHistoryTemps();
+  if (abandoned) console.log(`[veneer-pro-runner] removed ${abandoned} abandoned history folders`);
   scheduled.start();
   wakeups.start();
   buildQueue.start();

@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { ConversationEvent } from '../../runtime/events.js';
 import type { CreatedFileRef } from '../types.js';
+import { fileStamp } from '../fileStamp.js';
 import { findRolloutFile, readCodexTranscript, readShadowFiles, shadowFilesPath, shadowTranscriptPath } from './transcript.js';
 
 interface HistoryDirectories {
@@ -108,6 +109,13 @@ export async function readCodexHistory(dirs: HistoryDirectories, sessionId: stri
     return [...legacy, ...current];
   }));
   return parts.flat();
+}
+
+/** Changes whenever a file readCodexHistory reads changes. */
+export async function codexHistoryStamp(dirs: HistoryDirectories, sessionId: string): Promise<string> {
+  const files = (await historyEntries(dirs, sessionId)).flatMap((entry) =>
+    [dirs.legacyTranscriptsDir, dirs.transcriptsDir].flatMap((dir) => dir ? [shadowTranscriptPath(dir, entry.sessionId)] : []));
+  return (await Promise.all(files.map(fileStamp))).join('|');
 }
 
 export async function readCodexHistoryFiles(dirs: HistoryDirectories, sessionId: string): Promise<CreatedFileRef[]> {

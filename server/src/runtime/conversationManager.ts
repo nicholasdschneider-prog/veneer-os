@@ -828,7 +828,9 @@ export function createConversationManager({
   const historyPages=new HistoryPages(),snapshotRevisions=new WeakMap<ConversationEvent[],number>();
   const streamEpoch=crypto.randomUUID();
   let streamRevision=0;
-  bus.on('event',(_id:string,event:ConversationEvent)=>{Object.defineProperty(event,'streamRevision',{value:++streamRevision,enumerable:false,configurable:true});Object.defineProperty(event,'streamEpoch',{value:streamEpoch,enumerable:false,configurable:true});});
+  /** Last stream revision of each chat, so an open can tell whether that chat changed. */
+  const chatRevisions=new Map<string,number>();
+  bus.on('event',(id:string,event:ConversationEvent)=>{chatRevisions.set(id,streamRevision+1);Object.defineProperty(event,'streamRevision',{value:++streamRevision,enumerable:false,configurable:true});Object.defineProperty(event,'streamEpoch',{value:streamEpoch,enumerable:false,configurable:true});});
   bus.setMaxListeners(100);
   // HTTP mutation replies and runner WebSocket events use different transports.
   // Stamp snapshots when they are created so a delayed reply cannot overwrite a
@@ -1615,6 +1617,28 @@ export function createConversationManager({
   );
   function queuedWakeKey(conversationId: string, messageId: number): string | null {
     return (queuedWakeKeyStmt.get(conversationId, messageId) as { wake_key: string } | undefined)?.wake_key ?? null;
+  }
+
+  const historyStampStmt = db.prepare(`SELECT
+      (SELECT max(seq) FROM conversation_history_segments WHERE conversation_id = @id) AS segment,
+      (SELECT updated_at FROM conversation_provider_context WHERE conversation_id = @id) AS frozen,
+      (SELECT max(id) || ':' || count(*) || ':' || count(resolved_at) FROM approvals WHERE conversation_id = @id) AS approvals,
+      (SELECT count(*) || ':' || count(resolved_at) FROM questions WHERE conversation_id = @id) AS questions,
+      (SELECT max(id) FROM turn_origins WHERE conversation_id = @id) AS origins,
+      (SELECT max(id) FROM turn_recall WHERE conversation_id = @id) AS recall,
+      (SELECT max(id) FROM turn_stops WHERE conversation_id = @id) AS stops,
+      (SELECT max(id) FROM agent_message_receipts WHERE source_conversation_id = @id) AS receipts,
+      (SELECT max(id) FROM bot_lane_surfaced WHERE owner_id = @id) AS surfaced`);
+  /** Changes whenever anything readSnapshot reads for this chat changes; null when the provider cannot say. */
+  async function historyStamp(conversationId: string): Promise<string | null> {
+    const row = db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) as ConversationRow | undefined;
+    const adapter = row && adapters[row.provider];
+    if (!row || !adapter?.transcriptStamp) return null;
+    const transcript = await adapter.transcriptStamp({ cwd: resolveWorkspace(row).workspaceDir, nativeSessionId: row.native_session_id });
+    if (transcript === null) return null;
+    // Read after the await, so the caller compares it with nothing in between.
+    return JSON.stringify([row.provider, row.native_session_id, transcript, chatRevisions.get(conversationId) ?? 0,
+      historyStampStmt.get({ id: conversationId })]);
   }
 
   /**
@@ -3247,8 +3271,14 @@ export function createConversationManager({
     },
     async historyPage(conv,token,before) {
       if(token)return historyPages.page(conv.id,token,before??0);
-      const events=await this.snapshot(conv);
-      return historyPages.openAsync(conv.id,events,snapshotRevisions.get(events)??0,streamEpoch);
+      return historyPages.openShared(conv.id,{
+        epoch:streamEpoch,
+        stamp:()=>historyStamp(conv.id),
+        load:async()=>{
+          const events=await this.snapshot(db.prepare('SELECT * FROM conversations WHERE id=?').get(conv.id) as ConversationRow|undefined??conv);
+          return {events,revision:snapshotRevisions.get(events)??0};
+        },
+      });
     },
     historyRecord(conv,token,index){return historyPages.record(conv.id,token,index);},
     snapshot(conv) {

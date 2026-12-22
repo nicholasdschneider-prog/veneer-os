@@ -22,6 +22,7 @@ import type {
 } from '../types.js';
 import { createTurnWatchdog, isPollingToolName, turnTimeoutMessage } from '../turnWatchdog.js';
 import { controlResponseLine, parseWireLine, type RateLimitInfo } from './wire.js';
+import { fileStamp } from '../fileStamp.js';
 import { claudeNativeTranscriptPath, readClaudeAiTitle, readClaudeModel, readClaudeTranscript } from './transcript.js';
 import { displayClaudeRateLimitMessage, isClaudeSessionLimitMessage } from './rateLimitMessage.js';
 import type { ClaudeSessionLimitEvent } from './accountFailover.js';
@@ -1137,6 +1138,10 @@ export function createClaudeAdapter(opts: ClaudeAdapterOptions): ProviderAdapter
     runTurn,
     ...((opts.id ?? 'claude') === 'claude' ? { compactSession } : {}),
     readTranscript: (conv) => readClaudeTranscript(conv.cwd, conv.nativeSessionId, opts.configDir),
+    transcriptStamp: async (conv) => {
+      const file = await claudeNativeTranscriptPath(conv.cwd, conv.nativeSessionId, opts.configDir);
+      return file ? fileStamp(file) : null;
+    },
     // Claude Code deletes session JSONLs after cleanupPeriodDays (30 by
     // default), so this file is what the transcript archive protects.
     nativeTranscriptPath: (conv) => claudeNativeTranscriptPath(conv.cwd, conv.nativeSessionId, opts.configDir),

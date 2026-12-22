@@ -169,6 +169,8 @@ export interface ProviderAdapter {
   compactSession?(spec: CompactSessionSpec): CompactSessionHandle;
   /** Parse the native session file into normalized events (rehydrate). */
   readTranscript(conv: { cwd: string; nativeSessionId: string }): Promise<ConversationEvent[]>;
+  /** Cheap value that changes whenever the files behind readTranscript change; null when unknown. */
+  transcriptStamp?(conv: { cwd: string; nativeSessionId: string }): Promise<string | null>;
   /**
    * Where readTranscript reads its bytes from, when the provider keeps history
    * in a file it owns. Veneer archives that file and restores it if the

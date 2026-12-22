@@ -26,7 +26,9 @@ import {
   readShadowFiles,
   readShadowModel,
   writeShadowModel,
+  shadowTranscriptPath,
 } from './transcript.js';
+import { fileStamp } from '../fileStamp.js';
 import { disableVendorCompatScanners, ensureGrokProfile, grokAuthFile } from './profile.js';
 import {
   AcpClient,
@@ -959,6 +961,7 @@ export function createGrokAdapter(opts: GrokAdapterOptions): ProviderAdapter {
     mintSessionId: () => crypto.randomUUID(),
     runTurn,
     readTranscript: (conv) => readGrokTranscript(opts.transcriptsDir, conv.nativeSessionId),
+    transcriptStamp: (conv) => fileStamp(shadowTranscriptPath(opts.transcriptsDir, conv.nativeSessionId)),
     readModel: (conv) => readShadowModel(opts.transcriptsDir, conv.nativeSessionId),
     listModels,
     listCreatedFiles: async (conv) => {

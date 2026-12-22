@@ -25,7 +25,7 @@ import type {
 import { codexThreadConfig } from '../agentsMcp.js';
 import { createTurnWatchdog, isPollingToolName, turnTimeoutMessage } from '../turnWatchdog.js';
 import { appendShadowFiles, appendShadowTranscript, findRolloutFile, readCodexModel } from '../codex/transcript.js';
-import { readCodexHistory, readCodexHistoryFiles, recordCodexFork } from '../codex/history.js';
+import { codexHistoryStamp, readCodexHistory, readCodexHistoryFiles, recordCodexFork } from '../codex/history.js';
 import { requestModelList } from '../codex/models.js';
 import {
   AppServerClient,
@@ -1981,6 +1981,7 @@ export function createCodexAdapter(opts: CodexAdapterOptions): ProviderAdapter {
     runTurn,
     compactSession,
     readTranscript: (conv) => readCodexHistory(opts, conv.nativeSessionId),
+    transcriptStamp: (conv) => codexHistoryStamp(opts, conv.nativeSessionId),
     // Display history comes from Veneer's own shadow transcript; this is the
     // native rollout file resume needs, archived as cheap insurance. Named
     // rollout-<timestamp>-<thread>.jsonl, so it is only findable while it

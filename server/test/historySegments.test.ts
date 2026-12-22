@@ -91,7 +91,7 @@ function setup(legacy?: ConversationEvent[], withClaude = false) {
     return run.spec;
   };
   cleanups.push(async () => { manager.shutdown(); await flush(); db.close(); fs.rmSync(cwd, { recursive: true, force: true }); });
-  return { db, manager, row, transcripts, segments, makeDue, turnNow };
+  return { db, manager, row, transcripts, segments, makeDue, turnNow, codex };
 }
 
 const visible = (events: ConversationEvent[]) => events
@@ -197,6 +197,26 @@ describe('large frozen histories', () => {
     expect(events.length).toBeGreaterThan(145_000);
     const page = await manager.historyPage(row());
     expect(page.history.total).toBe(events.length);
+  });
+
+  it('reuses an unchanged open and rebuilds it after a transcript or saved-row change', async () => {
+    const { db, manager, row, transcripts, codex } = setup([]);
+    codex.transcriptStamp = async ({ nativeSessionId }) => String(transcripts.get(nativeSessionId)?.length ?? 0);
+    const open = async () => (await manager.historyPage(row())).history;
+    const first = await open();
+    expect((await open()).token).toBe(first.token);
+    transcripts.set('session-0', [...transcripts.get('session-0')!, ...turn(3, new Date().toISOString())]);
+    const second = await open();
+    expect(second.token).not.toBe(first.token);
+    expect(second.total).toBe(first.total + 3);
+    db.prepare("INSERT INTO turn_stops (conversation_id, stopped_at, reason) VALUES ('bot', ?, 'user')").run(new Date().toISOString());
+    const third = await open();
+    expect(third.token).not.toBe(second.token);
+    manager.bus.emit('event', 'bot', { type: 'notice', message: 'changed' });
+    expect((await open()).token).not.toBe(third.token);
+    manager.bus.emit('event', 'another-chat', { type: 'notice', message: 'elsewhere' });
+    const settled = await open();
+    expect((await open()).token).toBe(settled.token);
   });
 
   it('matches only this session’s recall rows, so an old identical prompt never attaches to a new turn', async () => {
