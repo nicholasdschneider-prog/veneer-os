@@ -37,3 +37,13 @@ Build #1357, requested by Nick after Anthropic's December 21 launch of Claude Op
 ## Rollback
 
 Claude 2.1.322 remains installed at `~/veneer-pro-home/.local/lib/veneer-provider-runtimes/claude-2.1.322`. Under a build slot, revert this change and run `installer/provider-runtimes.mjs --service-home /Users/archerclawdington/veneer-pro-home --provider claude`. Opus 5.5 stays selectable (unhide it in the picker) if Opus 5.6 refusals get in the way.
+
+## Deployment correction (December 22, 2026)
+
+The forced web and runner restart began at 14:56:37 UTC (9:56 AM Eastern) and caused downtime, followed by recovery. The restart log recorded two 30-second replacement timeouts and a failed local health check, yet the wrapper wrote its completion marker. That marker was not evidence of a healthy deployment.
+
+- **Downtime:** the last healthy watchdog sample was 14:56:13 UTC. Samples from 14:56:43 to 14:58:43 failed. The first healthy sample was 14:59:14 UTC.
+- **Recovery:** the original replacements, web PID 28855 and runner PID 29389, became healthy without a second restart.
+- **Migrations:** 0206, 0207 and 0208 were recorded at 14:56:40, 14:57:12 and 14:58:01 UTC.
+- **Exit code:** the logged "exit 0" was the status of `date`, not of the restart. The real code was not captured.
+- **Follow-up:** build #1362 corrects readiness reporting. The slow startup query is not yet confirmed.
