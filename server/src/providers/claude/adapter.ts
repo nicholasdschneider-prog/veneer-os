@@ -46,27 +46,24 @@ const INERT_PRINT_MODE_TOOLS = [
   'Monitor',
 ].join(',');
 /**
- * The "Latest models comparison" table at
- * https://platform.claude.com/docs/en/about-claude/models/overview — one
- * model per family plus retained previous Opus releases, not the full catalog
- * `GET /v1/models` returns (which also lists legacy/deprecated snapshots like
- * Fable 5, Opus 4.7/4.6, Sonnet 4.6/4.5, Opus 4.5/4.1). Fable 5.1 stays as
- * the retained previous Fable release. Excludes Claude Mythos 5 and 5.2
- * (Project Glasswing-gated, not generally available). Update this
- * set when Anthropic ships a new generation — see shared/models.md in the
- * claude-api skill.
+ * The Claude models Veneer offers in the picker, filtered from what
+ * `GET /v1/models` returns (which also lists legacy snapshots). Current
+ * generation as of 2026-12-21: Opus 5.6 (default), Sonnet 5.6, Fable 5.2 and
+ * Haiku 5.5. Opus 5.5 stays as the fallback for Opus 5.6 refusals and
+ * Sonnet 5.5 stays selectable at the owner's request. Superseded models
+ * (Fable 5.1, Opus 5, Opus 4.8, Sonnet 5, Haiku 4.5) were retired in build
+ * #1357; migration 0208 moved their saved selections. Excludes Claude Mythos
+ * (verified organizations only). Update this set when Anthropic ships a new
+ * generation — see shared/models.md in the claude-api skill — and pin a
+ * Claude Code version that knows the new ids in provider-runtimes.json.
  */
 const LATEST_CLAUDE_MODEL_IDS = new Set([
+  'claude-opus-5-6',
   'claude-opus-5-5',
   'claude-fable-5-2',
-  'claude-fable-5-1',
-  'claude-opus-5',
-  'claude-opus-4-8',
+  'claude-sonnet-5-6',
   'claude-sonnet-5-5',
-  'claude-sonnet-5',
   'claude-haiku-5-5',
-  'claude-haiku-4-5',
-  'claude-haiku-4-5-20251001',
 ]);
 
 /**

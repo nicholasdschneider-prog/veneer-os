@@ -48,6 +48,9 @@ export async function probeClaudeRateLimits(token: string, fetchFn: typeof fetch
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
+      // Stays on Haiku 4.5 on purpose (build #1357, 2026-12-22): a raw OAuth
+      // request to claude-haiku-5-5 returned 429 with no unified rate-limit
+      // headers, while Haiku 4.5 still returns them. Agent turns use 5.5.
       model: 'claude-haiku-4-5-20251001',
       max_tokens: 1,
       messages: [{ role: 'user', content: 'ok' }],

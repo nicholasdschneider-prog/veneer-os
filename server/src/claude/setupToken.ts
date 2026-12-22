@@ -358,7 +358,7 @@ export function probeClaudeToken(
   spawnFn: typeof spawn = spawn,
 ): Promise<ProbeResult> {
   return new Promise((resolve) => {
-    const child = spawnFn(claudeBin, ['-p', '--model', 'claude-haiku-4-5-20251001'], {
+    const child = spawnFn(claudeBin, ['-p', '--model', 'claude-haiku-5-5'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...proServiceEnv(), CLAUDE_CODE_OAUTH_TOKEN: token },
     });

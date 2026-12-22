@@ -207,7 +207,7 @@ export function claudeCuratorArgs(): string[] {
     '--print', '--input-format', 'text', '--output-format', 'json',
     '--no-session-persistence', '--safe-mode', '--disable-slash-commands', '--no-chrome',
     '--tools', '', '--permission-mode', 'dontAsk',
-    '--model', 'claude-haiku-4-5', '--effort', 'medium',
+    '--model', 'claude-haiku-5-5', '--effort', 'medium',
     '--json-schema', JSON.stringify(OUTPUT_SCHEMA),
   ];
 }

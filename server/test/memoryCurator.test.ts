@@ -76,7 +76,7 @@ describe('Luna memory curator', () => {
       '--model', 'gpt-5.6-luna', '--config', 'model_reasoning_effort="xhigh"',
     ]));
     expect(claudeArgs).toEqual(expect.arrayContaining([
-      '--model', 'claude-haiku-4-5', '--effort', 'medium', '--tools', '',
+      '--model', 'claude-haiku-5-5', '--effort', 'medium', '--tools', '',
     ]));
   });
 

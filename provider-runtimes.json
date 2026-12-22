@@ -1,7 +1,7 @@
 {
   "claude": {
     "installerUrl": "https://claude.ai/install.sh",
-    "version": "2.1.322"
+    "version": "2.1.355"
   },
   "codex": {
     "package": "@openai/codex",
