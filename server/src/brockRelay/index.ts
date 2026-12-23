@@ -1,8 +1,6 @@
 import type { AppContext } from '../context.js';
-import { createTicketPoller, MIRROR_SECRET } from '../csTickets/poll.js';
-import { readSecretValue } from '../secrets/readSecret.js';
 import { createBrockRelay } from './relay.js';
-import { createBrockRouter } from './routes.js';
+import { contextMirror, createBrockRouter } from './routes.js';
 import { createRelayHealth } from './health.js';
 import { currentJamesLink } from '../jamesLink/index.js';
 
@@ -19,11 +17,6 @@ export function startBrockRelay(ctx: AppContext) {
     fetch,
     now: () => Date.now(),
     log: (m) => console.warn(m),
-  });
-  // Ticket-thread files come through the same read-only OrderOps principal as the task pane.
-  const mirror = createTicketPoller(ctx.db, {
-    readCredential: async () => (await readSecretValue({ db: ctx.db, projectDopplerCli: ctx.projectDopplerCli ?? null }, { name: MIRROR_SECRET.credential, project: MIRROR_SECRET.project, config: MIRROR_SECRET.config })).value,
-    log: { info: () => {}, warn: (m) => console.warn(m) },
   });
   const health = createRelayHealth({
     db: ctx.db,
@@ -53,7 +46,7 @@ export function startBrockRelay(ctx: AppContext) {
   return {
     relay,
     health,
-    router: createBrockRouter(ctx, relay, getSecret, mirror, undefined, health),
+    router: createBrockRouter(ctx, relay, getSecret, contextMirror(ctx), undefined, health),
     stop() { clearInterval(timer); },
   };
 }

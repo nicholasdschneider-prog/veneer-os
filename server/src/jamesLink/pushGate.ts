@@ -6,8 +6,10 @@ import type { ThreadRow } from './registry.js';
  * The one push-eligibility gate for James's webhook (build #1350, Nick approved
  * 2026-12-21). It is an allowlist: an event is POSTed only when it is
  *
- *   decision_for_nick   a new decision waiting on Nick, in a thread James started
- *                       or follows, that Nick has not already seen in that chat;
+ *   decision_for_nick   any bot's card for Nick that opened or changed (decisionCards.ts,
+ *                       not this function: it needs no thread or follow);
+ *   decision_closed     such a card was answered, withdrawn, expired, reassigned or
+ *                       went stale (James's own answers are not echoed);
  *   question_for_james  the reply to James's own message (or a scheduled check)
  *                       that asks him something;
  *   final_result        the reply to James's own message, or the end of work in
@@ -21,20 +23,28 @@ import type { ThreadRow } from './registry.js';
  *
  * Everything else is an inbox row James can pull (GET /api/james/inbox) and the
  * 8:30 AM ET digest summarizes. Urgent items (money, customer, phone, order or
- * outage notices, and anything that breaks) bypass both the 10-minute batch
- * window and the 12-per-day cap.
+ * outage notices, and anything that breaks) go at once. Thread replies and card
+ * events go within a minute and never count toward the 12-per-day cap (Nick,
+ * 2026-12-23). Other items past the cap stay pending for the next POST.
  */
 
-export const PUSH_KINDS = ['decision_for_nick', 'question_for_james', 'final_result', 'failure', 'notify', 'routine_alert', 'test'] as const;
+export const PUSH_KINDS = ['decision_for_nick', 'decision_closed', 'question_for_james', 'final_result', 'failure', 'notify', 'routine_alert', 'test'] as const;
 export type PushKind = (typeof PUSH_KINDS)[number];
 export const INBOX_KINDS = [
   'progress', 'build_ack', 'nick_thread', 'wake_chain_stopped', 'approved_action_stuck', 'status_check',
+  // 'capped' only on rows from before 2026-12-23; the cap now holds items instead.
   'duplicate', 'quiet', 'status_changed', 'stale', 'capped',
 ] as const;
 export type InboxKind = (typeof INBOX_KINDS)[number];
 
 export const COALESCE_MS = 10 * 60_000;
 export const DAILY_PUSH_CAP = 12;
+/** Replies and card events share one POST per minute. */
+export const FAST_COALESCE_MS = 60_000;
+
+/** Thread replies and card events neither wait for the batch window nor count toward the daily cap. */
+export const capExempt = (e: { reason: string; kind: string | null }) =>
+  e.reason === 'reply' || e.kind === 'decision_for_nick' || e.kind === 'decision_closed';
 export const DEDUPE_MS = 24 * 3_600_000;
 /** Nick worked in the chat this recently: an approved-action stall is not news to him. */
 export const NICK_ACTIVE_MS = 2 * 3_600_000;
@@ -50,8 +60,6 @@ export type GateEvent =
     thread: Pick<ThreadRow, 'started_by' | 'followed'>;
     answersJames: boolean;
     asked: boolean;
-    /** Decisions needing Nick that no earlier push carried. */
-    needsNick: string[];
     check: boolean;
     text: string;
   }
@@ -108,19 +116,6 @@ export function hasPendingWork(db: Database.Database, conversationId: string): b
   ).get(conversationId, conversationId, conversationId);
 }
 
-/** Decisions Nick has not already seen: no human message in that chat since the decision was raised. */
-function unseenByNick(db: Database.Database, conversationId: string, ids: string[]): { id: string; version: number }[] {
-  const get = db.prepare("SELECT id, version, created_at, updated_at FROM bot_decisions WHERE id = ? AND state = 'needs_input'");
-  return ids.flatMap((id) => {
-    const d = get.get(id) as { id: string; version: number; created_at: string; updated_at: string } | undefined;
-    if (!d) return [];
-    const raised = toIso(d.updated_at || d.created_at);
-    return humanActiveSince(db, conversationId, raised) ? [] : [{ id: d.id, version: d.version }];
-  });
-}
-
-const toIso = (value: string) => /[zZ]|[+-]\d\d:?\d\d$/.test(value) ? new Date(value).toISOString() : new Date(`${value.replace(' ', 'T')}Z`).toISOString();
-
 export function pushEligibility(db: Database.Database, event: GateEvent, nowMs: number): GateResult {
   const inbox = (kind: InboxKind, why: string, dedupeKey: string | null = null): GateResult => ({ push: false, kind, urgent: false, dedupeKey, why });
   const push = (kind: PushKind, why: string, dedupeKey: string, urgent = false): GateResult => ({ push: true, kind, urgent, dedupeKey, why });
@@ -150,10 +145,6 @@ export function pushEligibility(db: Database.Database, event: GateEvent, nowMs: 
   // A reply in a thread James started, follows, or the answer to his own message.
   const text = normalize(event.text);
   if (event.thread.started_by === 'nick' && !event.answersJames) return inbox('nick_thread', 'Nick started this thread and sees it in Veneer');
-  const decisions = unseenByNick(db, id, event.needsNick);
-  if (decisions.length) {
-    return push('decision_for_nick', 'a new decision waits on Nick', sha(`decision|${decisions.map((d) => `${d.id}:${d.version}`).join(',')}`));
-  }
   if (event.check) {
     return event.asked
       ? push('question_for_james', 'a scheduled check asks James', sha(`question|${id}|${text}`))

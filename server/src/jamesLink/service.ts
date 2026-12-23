@@ -7,7 +7,8 @@ import { moveConversationToProject } from '../conversations/moveToProject.js';
 import { pruneIdempotency } from './idempotency.js';
 import { classifyCheckTurn, openDecisions, threadContext, type CheckInfo, type CheckTurn } from './checks.js';
 import { ApprovedActions, type ApprovedActionInput } from './approvedActions.js';
-import { COALESCE_MS, DAILY_PUSH_CAP, isDuplicate, pushEligibility, type GateEvent, type GateResult } from './pushGate.js';
+import { capExempt, COALESCE_MS, DAILY_PUSH_CAP, FAST_COALESCE_MS, isDuplicate, pushEligibility, sha, type GateEvent, type GateResult } from './pushGate.js';
+import { syncDecisionCards, type CardEvent } from './decisionCards.js';
 import { decisionBrief } from '../brockRelay/relay.js';
 import type { Decision } from '../bots/service.js';
 import {
@@ -20,9 +21,10 @@ import {
  * notify_james goes through one allowlist gate (pushGate.ts). Allowed items
  * are coalesced into one v2 webhook POST ('veneer.push', items[]) per 10
  * minutes, at most 12 non-urgent POSTs per ET day (the 12th carries a
- * cap_reached item). Urgent items (money, customer, phone, order, outage and
- * anything that breaks) POST at once and never count against or wait on the
- * cap. Everything else is an inbox row (GET /api/james/inbox) summarized in the
+ * cap_reached item; later items stay pending and ride the next POST, at the
+ * latest the first one after midnight ET). Thread replies and card events go
+ * within a minute, and urgent items (money, customer, phone, order, outage and
+ * anything that breaks) at once; neither counts against the cap. Everything else is an inbox row (GET /api/james/inbox) summarized in the
  * 8:30 AM ET digest email. A push whose two POSTs fail is held for that day's
  * digest email, except an urgent or test push, which is emailed at once.
  */
@@ -171,6 +173,8 @@ export class JamesLink {
       } else if (event.type === 'text_final') {
         this.lastText.set(conversationId, { turnId: event.turnId, markdown: event.markdown });
       } else if (event.type === 'turn_done') {
+        // A card raised, revised or withdrawn in this turn goes in the same POST as the reply.
+        if (this.syncCards()) queueMicrotask(() => void this.flush());
         const last = this.lastText.get(conversationId);
         this.lastText.delete(conversationId);
         const meta = this.turnMeta.get(conversationId);
@@ -190,13 +194,11 @@ export class JamesLink {
         const check = answersJames || turnMeta?.james ? null : classifyCheckTurn(this.db, conversationId, turnMeta);
         const forJames = isJamesThread(stamped.thread) || answersJames;
         if (!forJames) { if (check) this.closeStatusOnlyRun(conversationId, check, false); return; }
-        const needsNick = this.newDecisionsNeedingNick(conversationId);
         const gate = pushEligibility(this.db, {
-          source: 'reply', conversationId, thread: stamped.thread, answersJames, asked: stamped.asked, needsNick, check: !!check, text: last.markdown,
+          source: 'reply', conversationId, thread: stamped.thread, answersJames, asked: stamped.asked, check: !!check, text: last.markdown,
         }, this.deps.now());
         const verdict = this.enqueueGated(conversationId, 'reply', stamped.turn, {
           author: 'veneer', asks_question: stamped.asked, excerpt: excerpt(last.markdown), answers_james: answersJames,
-          ...(needsNick.length ? { needs_nick: needsNick } : {}),
           ...(check ? { check: { kind: check.kind, key: check.key, name: check.name, task_id: check.task_id, run_id: check.run_id } } : {}),
         }, gate);
         if (check) this.closeStatusOnlyRun(conversationId, check, verdict.push);
@@ -252,15 +254,29 @@ export class JamesLink {
     return { ...verdict, eventId: id };
   }
 
-  /** Decisions in this chat waiting on Nick that no POSTed reply has carried yet. */
-  private newDecisionsNeedingNick(conversationId: string): string[] {
-    const open = this.db.prepare("SELECT id FROM bot_decisions WHERE conversation_id = ? AND state = 'needs_input' ORDER BY created_at, id")
-      .all(conversationId) as { id: string }[];
-    const carried = this.db.prepare(
-      `SELECT 1 FROM james_push_events e, json_each(e.detail_json, '$.needs_nick') j
-        WHERE e.conversation_id = ? AND e.reason = 'reply' AND e.disposition IS NULL AND j.value = ? LIMIT 1`,
-    );
-    return open.map((d) => d.id).filter((id) => !carried.get(conversationId, id));
+  // ── Cards waiting on Nick ─────────────────────────────────────────────────
+  /** Record every change to a card waiting on Nick since the last pass. Returns how many were recorded. */
+  syncCards(): number {
+    try {
+      return syncDecisionCards(this.db, iso(this.deps.now()), (event) => this.recordCard(event));
+    } catch (err) {
+      this.log(`decision card sync failed: ${(err as Error).message}`);
+      return 0;
+    }
+  }
+
+  private recordCard({ decision: d, event, outcome }: CardEvent) {
+    ensureThread(this.db, d.conversation_id);
+    const open = event === 'opened' || event === 'changed';
+    const question = (JSON.parse(d.proposal_json) as { question?: string }).question ?? '';
+    const how = open ? (event === 'opened' ? 'New card for Nick' : 'Card for Nick changed') : `Card ${event}`;
+    this.enqueueGated(d.conversation_id, 'notify', null, {
+      author: 'veneer', excerpt: excerpt(`${how}: ${question}`), needs_nick: [d.id], decision_event: event, decision_version: d.version,
+      ...(outcome ? { outcome } : {}),
+    }, {
+      push: true, kind: open ? 'decision_for_nick' : 'decision_closed', urgent: false,
+      dedupeKey: sha(`card|${d.id}|${d.version}|${event}`), why: `${how} (version ${d.version})`,
+    });
   }
 
   // ── James's actions ───────────────────────────────────────────────────────
@@ -403,6 +419,7 @@ export class JamesLink {
     await this.approved.sweep().catch((err: Error) => this.log(`approved-action sweep failed: ${err.message}`));
     if (this.ticks % 60 === 1) pruneIdempotency(this.db, now);
     if (this.ticks % 2 === 1) await this.pollEmailCommands().catch((err: Error) => this.log(`email poll failed: ${err.message}`));
+    this.syncCards();
     await this.flush();
     await this.maybeSendDigestEmail(now);
   }
@@ -566,7 +583,7 @@ export class JamesLink {
     const pushId = (this.db.prepare('SELECT push_id FROM james_push_events WHERE id = ?').get(verdict.eventId) as { push_id: number | null }).push_id;
     if (pushId) this.db.prepare('UPDATE james_notifications SET push_id = ? WHERE idempotency_key = ?').run(pushId, key);
     const result = this.notification(conversationId, key);
-    if (result.ok && !pushId) return { ...result, replay: false, status: 'inbox' };
+    if (result.ok && !pushId) return { ...result, replay: false, status: pushId === 0 ? 'inbox' : 'queued' };
     return result.ok ? { ...result, replay: false } : result;
   }
 
@@ -681,8 +698,8 @@ export class JamesLink {
    * Send what the gate allowed. Urgent items (or `force`, a test push) go at
    * once with everything else pending. Otherwise one batch per 10 minutes
    * (`immediate` skips the wait for a human-directed notify), at most
-   * DAILY_PUSH_CAP non-urgent POSTs per ET day; past the cap items stay in the
-   * inbox. Stale items (decision answered, James already replied) are dropped
+   * DAILY_PUSH_CAP non-urgent POSTs per ET day; past the cap items stay pending
+   * and ride the next POST. Replies and card events wait at most a minute. Stale items (decision answered, James already replied) are dropped
    * to the inbox before sending.
    */
   flush(options: { force?: boolean; immediate?: boolean; simulateWebhookFailure?: boolean } = {}): Promise<void> {
@@ -695,7 +712,7 @@ export class JamesLink {
     return run();
   }
 
-  private toInbox(ids: number[], kind: 'stale' | 'capped', why: string) {
+  private toInbox(ids: number[], kind: 'stale', why: string) {
     if (!ids.length) return;
     const update = this.db.prepare(
       `UPDATE james_push_events SET push_id = 0, disposition = 'suppressed', kind = ?, gate = 'inbox', urgent = 0,
@@ -711,6 +728,8 @@ export class JamesLink {
     if (e.kind === 'decision_for_nick' && detail.needs_nick?.length) {
       const open = detail.needs_nick.filter((id) => this.db.prepare("SELECT 1 FROM bot_decisions WHERE id = ? AND state = 'needs_input'").get(id));
       if (!open.length) return 'the decision was answered before the push went out';
+      const version = (detail as { decision_version?: number }).decision_version;
+      if (version && !this.db.prepare('SELECT 1 FROM bot_decisions WHERE id = ? AND version = ? AND stale_json IS NULL').get(detail.needs_nick[0], version)) return 'the card changed before the push went out';
     }
     if ((e.kind === 'question_for_james' || e.kind === 'final_result') && e.turn !== null) {
       const replied = this.db.prepare("SELECT 1 FROM james_thread_messages WHERE conversation_id = ? AND author = 'james' AND turn > ? LIMIT 1").get(e.conversation_id, e.turn);
@@ -722,9 +741,9 @@ export class JamesLink {
   private nonUrgentBatchesToday(now: number): { count: number; last: string | null } {
     const today = etClock(now).date;
     const rows = this.db.prepare(
-      "SELECT created_at FROM james_pushes WHERE kind = 'batch' AND urgent = 0 AND created_at >= ? ORDER BY created_at, id",
-    ).all(iso(now - 26 * 3_600_000)) as { created_at: string }[];
-    const todays = rows.filter((r) => etClock(Date.parse(r.created_at)).date === today);
+      "SELECT created_at, cap_exempt FROM james_pushes WHERE kind = 'batch' AND urgent = 0 AND created_at >= ? ORDER BY created_at, id",
+    ).all(iso(now - 26 * 3_600_000)) as { created_at: string; cap_exempt: number }[];
+    const todays = rows.filter((r) => !r.cap_exempt && etClock(Date.parse(r.created_at)).date === today);
     return { count: todays.length, last: rows.at(-1)?.created_at ?? null };
   }
 
@@ -744,20 +763,19 @@ export class JamesLink {
     if (!pending.length) return;
     const test = pending.some((e) => e.reason === 'test');
     const urgent = test || options.force || pending.some((e) => e.urgent === 1);
+    const exempt = !urgent && pending.some(capExempt);
     let capReached = false;
     if (!urgent) {
       const { count, last } = this.nonUrgentBatchesToday(now);
-      if (count >= DAILY_PUSH_CAP) {
-        this.toInbox(pending.map((e) => e.id), 'capped', `daily cap of ${DAILY_PUSH_CAP} non-urgent pushes reached`);
-        return;
-      }
-      if (!options.immediate && last && Date.parse(last) > now - COALESCE_MS) return;
-      capReached = count === DAILY_PUSH_CAP - 1;
+      // Past the cap, items stay pending: they ride the next exempt or urgent POST, or the first one after midnight ET.
+      if (!exempt && count >= DAILY_PUSH_CAP) return;
+      if (!options.immediate && last && Date.parse(last) > now - (exempt ? FAST_COALESCE_MS : COALESCE_MS)) return;
+      capReached = !exempt && count === DAILY_PUSH_CAP - 1;
     }
     const threads = [...new Set(pending.map((e) => e.conversation_id))];
     const pushId = Number(this.db.prepare(
-      "INSERT INTO james_pushes (conversation_id, kind, payload_json, status, created_at, urgent, item_count) VALUES (?, 'batch', '{}', 'sending', ?, ?, ?)",
-    ).run(threads.length === 1 ? threads[0] : null, iso(now), urgent ? 1 : 0, pending.length).lastInsertRowid);
+      "INSERT INTO james_pushes (conversation_id, kind, payload_json, status, created_at, urgent, item_count, cap_exempt) VALUES (?, 'batch', '{}', 'sending', ?, ?, ?, ?)",
+    ).run(threads.length === 1 ? threads[0] : null, iso(now), urgent ? 1 : 0, pending.length, exempt ? 1 : 0).lastInsertRowid);
     const payload = this.batchPayload(pushId, pending, { urgent: !!urgent, capReached, now });
     this.db.transaction(() => {
       this.db.prepare('UPDATE james_pushes SET payload_json = ? WHERE id = ?').run(JSON.stringify(payload), pushId);
@@ -776,7 +794,7 @@ export class JamesLink {
     if (opts.capReached) {
       items.push({
         kind: 'cap_reached', event_id: null, dedupe_key: null, urgent: false, created_at: iso(opts.now), thread: null,
-        text: `This is the ${DAILY_PUSH_CAP}th non-urgent push today (ET). Further non-urgent items wait in the inbox (GET /api/james/inbox) and the 8:30 AM ET digest until midnight ET; urgent items still push at once.`,
+        text: `This is the ${DAILY_PUSH_CAP}th capped push today (ET). Further items of that kind wait for the next push, at the latest the first one after midnight ET, and show in GET /api/james/inbox meanwhile; thread replies, decision cards and urgent items still push.`,
         no_reread: true,
       } as unknown as ReturnType<JamesLink['item']>);
     }
@@ -800,7 +818,7 @@ export class JamesLink {
    */
   item(e: EventRow, pushed: boolean) {
     const detail = JSON.parse(e.detail_json) as Record<string, unknown> & {
-      excerpt?: string; text?: string; needs_nick?: string[]; system?: string; data?: Record<string, unknown>; gate_why?: string;
+      excerpt?: string; text?: string; needs_nick?: string[]; decision_event?: string; outcome?: Record<string, unknown>; system?: string; data?: Record<string, unknown>; gate_why?: string;
       urgent_for_nick?: string; check?: Record<string, unknown>; routine?: Record<string, unknown>;
     };
     const thread = e.conversation_id ? getThread(this.db, e.conversation_id) : undefined;
@@ -811,6 +829,8 @@ export class JamesLink {
       dedupe_key: e.dedupe_key,
       urgent: e.urgent === 1,
       pushed,
+      /** Waiting for the next POST (the batch window or the daily cap). */
+      held: e.push_id === null && !pushed,
       created_at: e.created_at,
       why: detail.gate_why ?? null,
       thread: thread ? { id: thread.conversation_id, title: thread.title ?? '(untitled)', started_by: thread.started_by, status: thread.status, turn: thread.turn, url: this.threadUrl(thread.conversation_id) } : null,
@@ -831,6 +851,10 @@ export class JamesLink {
       order_numbers: [] as string[],
       customer: null as { name: string | null; email: string | null; phone: string | null } | null,
       decisions: [] as Array<{ decision_id: string; version: number; question: string; bot: string | null }>,
+      /** Card events only: opened, changed, answered, withdrawn, expired, stale or reassigned, with how it closed. */
+      decision_event: detail.decision_event ?? null,
+      outcome: detail.outcome ?? null,
+      answer: null as Record<string, unknown> | null,
       context: thread ? threadContext(this.db, thread.conversation_id, this.checkOf(thread.conversation_id, [e])) : null,
       reply: thread ? {
         method: 'POST',
@@ -840,7 +864,7 @@ export class JamesLink {
       } : null,
       no_reread: true,
     };
-    if (e.kind === 'decision_for_nick' || detail.needs_nick?.length) {
+    if (e.kind === 'decision_for_nick' || e.kind === 'decision_closed' || detail.needs_nick?.length) {
       const get = this.db.prepare('SELECT * FROM bot_decisions WHERE id = ?');
       for (const id of detail.needs_nick ?? []) {
         const d = get.get(id) as Decision | undefined;
@@ -858,6 +882,14 @@ export class JamesLink {
             base.facts = brief.facts;
             base.order_numbers = brief.orders;
             base.customer = brief.customer;
+            if (e.kind === 'decision_for_nick') {
+              if (base.reply) base.reply.body_template.text = '<a message to the bot; it does not answer the card>';
+              base.answer = {
+                method: 'POST', url: `${origin}/api/james/decisions/${d.id}/answer`, idempotency_key_required: true,
+                body_template: { expected_version: d.version, choice_id: '<option id, or send text instead>', nick_quote: '<Nick\'s exact words>' },
+                details_url: `${origin}/api/james/decisions/${d.id}`,
+              };
+            }
           }
         } catch (err) {
           this.log(`decision brief failed for ${id}: ${(err as Error).message}`);
@@ -1086,10 +1118,10 @@ export class JamesLink {
     const acked = Number(getState(this.db, 'inbox_acked_through') ?? 0);
     const since = opts.since ?? acked;
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), INBOX_MAX);
-    const where = ['kind IS NOT NULL', 'id > ?', 'push_id IS NOT NULL'];
+    const where = ['kind IS NOT NULL', 'id > ?'];
     const params: unknown[] = [since];
     if (opts.kinds?.length) { where.push(`kind IN (${opts.kinds.map(() => '?').join(',')})`); params.push(...opts.kinds); }
-    if (opts.includePushed === false) where.push('push_id = 0');
+    if (opts.includePushed === false) where.push('COALESCE(push_id, 0) = 0');
     const rows = this.db.prepare(`SELECT * FROM james_push_events WHERE ${where.join(' AND ')} ORDER BY id LIMIT ?`).all(...params, limit + 1) as EventRow[];
     const page = rows.slice(0, limit);
     const counts = Object.fromEntries((this.db.prepare(

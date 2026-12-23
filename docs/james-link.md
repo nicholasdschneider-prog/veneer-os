@@ -17,8 +17,9 @@ waiting_on_james.
 Since build #1350 (2026-12-21, Nick approved via James) one allowlist gate (`server/src/jamesLink/pushGate.ts`)
 decides every POST. Only these are pushed:
 
-- `decision_for_nick`: a new decision waiting on Nick in a thread James started or follows, unless Nick already
-  wrote in that chat after it was raised;
+- `decision_for_nick`: any bot's card for Nick when it opens or gets a new version, and `decision_closed` when it is
+  answered, withdrawn, expired, reassigned or goes stale. Following and who started the thread do not matter (see
+  Decision cards below);
 - `question_for_james`: the reply to James's own message (or a scheduled check) that asks him something;
 - `final_result`: the reply to James's own message, or finished work in a thread he started (the build turn
   ending, or a reply with no queued build, pending wake-up or open decision left); never a build queued/started ack;
@@ -33,12 +34,14 @@ decides every POST. Only these are pushed:
 Everything else is an inbox row (`james_push_events` with `push_id = 0` and a `kind`): stopped wake-up chains, slow
 approved actions, progress and status replies, build acks, status-only scheduled checks, threads Nick started (he sees
 them in Veneer; the reply to James's own message there still comes), quiet threads, email status changes, a repeat of
-the same item within 24 hours (`duplicate`), items made moot before sending (`stale`) and items past the cap
-(`capped`). A mention of James no longer makes him follow a thread; only `POST /threads/:id/follow` or James writing
+the same item within 24 hours (`duplicate`) and items made moot before sending (`stale`). `capped` appears only on
+rows from before 2026-12-23. A mention of James no longer makes him follow a thread; only `POST /threads/:id/follow` or James writing
 in it does.
 
-Allowed items are coalesced into one POST per 10 minutes, at most 12 non-urgent POSTs per ET day; the 12th carries a
-`cap_reached` item. Urgent items (money, customer, phone, order or outage notices, and anything that breaks) POST at
+Thread replies and card events share one POST per minute and never count toward the cap (Nick, 2026-12-23;
+`james_pushes.cap_exempt`). Other allowed items are coalesced into one POST per 10 minutes, at most 12 such POSTs per
+ET day; the 12th carries a `cap_reached` item. Past the cap an item stays pending (`held: true` in the inbox) and
+rides the next POST of any kind, at the latest the first one after midnight ET. Urgent items (money, customer, phone, order or outage notices, and anything that breaks) POST at
 once with whatever is pending, never wait on or count against the cap, and are emailed at once if the webhook fails.
 
 The body is `type: veneer.push`, `version: 2`: `push_id`, `sent_at`, `urgent`, `inbox_url` and `items[]`. Each item is
@@ -79,6 +82,10 @@ the owner login for this path only.
 | `POST /threads/:id/project {project_id}` | move a thread and its side chats into a project, same as the web chat menu (snapshot cleared, files follow, browser stopped); 409 `thread_working` mid-reply; `changed: false` when already there |
 | `GET /bots` | active registered bots with their standing chat as a thread |
 | `POST /bots/{bot}/message {text, expected_turn?}` | message a bot by name or chat id in its standing chat |
+| `GET /decisions?state=&bot=&assignee=&limit=&offset=` / `GET /decisions/:id` | decision cards from every bot (default: open cards for Nick), and one card with evidence, files and discussion |
+| `GET /decisions/:id/files/:version/:file` | a photo, document or ticket attachment on the card (bearer key required) |
+| `POST /decisions/:id/answer {expected_version, choice_id \| text, nick_quote, note?, scope?}` | answer as Nick; `Idempotency-Key` and Nick's exact words are required |
+| `POST /decisions/:id/discuss {expected_version, text, nick_quote?}` / `dismiss {expected_version}` | talk to the bot on the card; clear an answered card |
 | `GET /builds?project_id=` | the build queue: every queued, running or paused build with `id`, `title`, `position` (1-based within its workspace), `status`, `scope`, `project_id`, `project`, `thread_id` |
 | `POST /builds/:id/move {position: N} \| {before: id} \| {after: id}` | reorder a queued build within its workspace (build #736, 2026-10-12); a running, failed or stopped build cannot move (409 `not_movable`) and stays at the head; `before`/`after` must be in the same workspace; every move is logged with who, when, old and new position and shown in the queue history in Veneer |
 
@@ -88,6 +95,21 @@ different body is 409 `idempotency_conflict`; 5xx responses are not stored.
 
 James writing in a bot's standing chat does not make him follow it. The turn that starts with his marked message is
 recorded in `james_threads.james_answer_turn_id`, and only that turn's reply is pushed (`answers_james: true`).
+
+## Decision cards (Phase 1 of UI parity, 2026-12-23)
+
+Nick approved James answering any card for him, money cards included, with Nick's exact words each time. Code:
+`decisionRoutes.ts` (API), `decisionCards.ts` (events), migration `0210_james_decision_cards.sql`.
+
+- An answer takes the web card's own path (`choose` / `answerCustom` in `server/src/bots/service.ts`) with the owner as
+  the actor, so who may answer, version and stale checks, the shared-queue claim, the one-time build pass and the bot's
+  wake-up are the same as a click. `nick_quote` is stored on the answer as `relayed_by {name: "James", quote}` in
+  `bot_decisions.answer_json` and the `answered` event, whose request key starts with `james:`.
+- A discussion message with `nick_quote` is Nick's version-bound instruction. Without it the message is James's own and
+  creates no instruction, so a bot cannot record it as Nick's decision.
+- `james_decision_cards` holds the last version and status James was told about. It is compared with `bot_decisions`
+  after every bot turn and once a minute, so events survive a restart. Cards already open when the migration ran were
+  seeded without an event. James's own answers are not echoed back.
 
 ## Bot-to-James notification (build #778, 2026-10-13)
 

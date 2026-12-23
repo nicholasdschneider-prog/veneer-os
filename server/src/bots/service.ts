@@ -289,6 +289,8 @@ export type Decision = {
   updated_at: string;
 };
 export type Actor = { user: UserRow; conversationId?: string };
+/** The human's own answer, passed on word for word by their authorized operator (James's API). */
+export type RelayedBy = { name: string; quote: string };
 export class BotError extends Error {
   constructor(
     public status: number,
@@ -1060,7 +1062,7 @@ export function createBotService(source: Database.Database) {
         return view(actor, read(actor, id));
       })();
     },
-    choose(actor: Actor, id: string, version: number, key: string, choiceId: string, note: string, scope: string, handlingRevision?: number): ReturnType<typeof view> {
+    choose(actor: Actor, id: string, version: number, key: string, choiceId: string, note: string, scope: string, handlingRevision?: number, relayedBy?: RelayedBy): ReturnType<typeof view> {
       return db.transaction(() => {
         const d = read(actor, id);
         cas(d, version);
@@ -1071,6 +1073,7 @@ export function createBotService(source: Database.Database) {
           action: choice.action, text: note.trim() || choice.label, scope,
           choice_id: choice.id, choice_label: choice.label,
           ...('answer' in choice && choice.answer ? { answer: choice.answer } : {}),
+          ...(relayedBy ? { relayed_by: relayedBy } : {}),
         }, handlingRevision);
       })();
     },
@@ -1081,12 +1084,13 @@ export function createBotService(source: Database.Database) {
      * executable from it. The bot reads it and revises or acts under the
      * existing guards.
      */
-    answerCustom(actor: Actor, id: string, version: number, key: string, text: string, handlingRevision?: number): ReturnType<typeof view> {
+    answerCustom(actor: Actor, id: string, version: number, key: string, text: string, handlingRevision?: number, relayedBy?: RelayedBy): ReturnType<typeof view> {
       const answer = text.trim();
       if (!answer) throw new BotError(400, 'Type what you want to happen before submitting');
       return createBotService(db).answer(actor, id, version, key, {
         action: 'custom', text: answer, scope: 'this_case',
         choice_id: CUSTOM_CHOICE_ID, choice_label: CUSTOM_CHOICE_LABEL, answer,
+        ...(relayedBy ? { relayed_by: relayedBy } : {}),
       }, handlingRevision);
     },
     answer(
@@ -1094,7 +1098,7 @@ export function createBotService(source: Database.Database) {
       id: string,
       version: number,
       key: string,
-      payload: { action: string; text: string; scope: string; choice_id?: string; choice_label?: string; answer?: string },
+      payload: { action: string; text: string; scope: string; choice_id?: string; choice_label?: string; answer?: string; relayed_by?: RelayedBy },
       handlingRevision?: number,
     ) {
       return db.transaction(() => {
@@ -1119,7 +1123,9 @@ export function createBotService(source: Database.Database) {
         const ev = event(actor, d, 'answered', payload, key);
         if(JSON.parse(d.proposal_json).purchase_timing) event(actor,d,'purchase_timing_context',{answer_event_id:ev,context:timingHumanContext(db,d.conversation_id,d.id)},key+':timing-context');
         const pass = decisionBuildPass(actor, d, payload);
-        wake(actor, d, ev, 'answer', payload, pass ? buildPassNotice(db, pass) : '');
+        const relayed = payload.relayed_by
+          ? `This is ${actor.user.display_name}'s own answer, passed on by ${payload.relayed_by.name}; payload.relayed_by.quote has the exact words. Treat it like a click on the card and do not ask for it again.` : '';
+        wake(actor, d, ev, 'answer', payload, [relayed, pass ? buildPassNotice(db, pass) : ''].filter(Boolean).join('\n'));
         return view(actor, read(actor, id));
       })();
     },

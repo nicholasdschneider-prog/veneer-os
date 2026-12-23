@@ -7,7 +7,8 @@ import { BotError, createBotService, type Actor, type Decision } from '../bots/s
 import { readDecisionImage } from '../bots/decisionImages.js';
 import { readDecisionEvidence, readEvidenceBytes, retainEvidenceBytes } from '../bots/decisionEvidence.js';
 import { createCsTicketService, presentMessage, type CsTicketMessageRow } from '../csTickets/service.js';
-import { attachmentPath } from '../csTickets/poll.js';
+import { attachmentPath, createTicketPoller, MIRROR_SECRET } from '../csTickets/poll.js';
+import { readSecretValue } from '../secrets/readSecret.js';
 import { createTaskService } from '../tasks/service.js';
 import { jamesAuth } from '../jamesLink/routes.js';
 import { idempotency } from '../jamesLink/idempotency.js';
@@ -44,6 +45,46 @@ const TestCardBody = z.object({ with_attachments: z.boolean().optional() }).stri
 const TEST_PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl6ZEAAAAAASUVORK5CYII=', 'base64');
 const TEST_PDF = Buffer.from('%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n');
 
+/** The bytes behind one card file: a card image, retained evidence, a proposed reply's attachment or a ticket message's file. */
+export async function readCardFile(ctx: AppContext, actor: Actor, mirror: AttachmentMirror, c: Omit<FileClaims, 'exp'>): Promise<{ type: string; bytes: Buffer; name: string } | null> {
+  const db = ctx.db;
+  const csTickets = createCsTicketService(db);
+  if (c.k === 'img' && typeof c.i === 'number') {
+    const found = await readDecisionImage(ctx, actor, c.d, c.v, c.i);
+    const d = db.prepare('SELECT proposal_json FROM bot_decisions WHERE id=?').get(c.d) as { proposal_json: string };
+    return { type: found.type, bytes: found.bytes, name: (JSON.parse(d.proposal_json) as { images?: { label: string }[] }).images?.[c.i]?.label ?? 'image' };
+  }
+  if (c.k === 'ev' && typeof c.i === 'number') {
+    const found = readDecisionEvidence(ctx, actor, c.d, c.v, c.i);
+    return { type: found.type, bytes: found.bytes, name: found.item.label };
+  }
+  if (c.k === 'blob' && c.h) {
+    const d = db.prepare('SELECT proposal_json FROM bot_decisions WHERE id=? AND version=?').get(c.d, c.v) as { proposal_json: string } | undefined;
+    const a = d && (JSON.parse(d.proposal_json) as { message_delivery?: { payload: { attachments?: { name: string; sha256?: string }[] } } }).message_delivery?.payload.attachments?.find((x) => x.sha256 === c.h);
+    const found = a ? readEvidenceBytes(ctx, c.h) : null;
+    return found && a ? { ...found, name: a.name } : null;
+  }
+  if (c.k === 'tm' && c.m && typeof c.i === 'number') {
+    const d = db.prepare('SELECT * FROM bot_decisions WHERE id=? AND version=?').get(c.d, c.v) as (Decision & { cs_ticket_id: string | null; task_id: string | null }) | undefined;
+    if (!d) return null;
+    const ticket = d.cs_ticket_id ? csTickets.read(d.cs_ticket_id) : d.task_id ? csTickets.ticketForTask(d.task_id) : undefined;
+    const m = ticket ? db.prepare("SELECT * FROM cs_ticket_messages WHERE id=? AND ticket_id=? AND direction<>'note'").get(c.m, ticket.id) as CsTicketMessageRow | undefined : undefined;
+    const a = m ? presentMessage(m).attachments[c.i] : undefined;
+    if (!a?.reference || !attachmentPath(a.reference)) return null;
+    const got = await mirror.fetchAttachment(a.reference);
+    return 'error' in got ? null : { ...got, name: a.name };
+  }
+  return null;
+}
+
+/** Ticket-thread files through the same read-only OrderOps principal as the task pane. */
+export function contextMirror(ctx: AppContext): AttachmentMirror {
+  return createTicketPoller(ctx.db, {
+    readCredential: async () => (await readSecretValue({ db: ctx.db, projectDopplerCli: ctx.projectDopplerCli ?? null }, { name: MIRROR_SECRET.credential, project: MIRROR_SECRET.project, config: MIRROR_SECRET.config })).value,
+    log: { info: () => {}, warn: (m) => console.warn(m) },
+  });
+}
+
 /**
  * /api/james/brock: the Brock relay's James-API surface. Mounted ahead of the
  * James router. File links are public and authenticated only by their signed,
@@ -73,7 +114,7 @@ export function createBrockRouter(ctx: AppContext, relay: BrockRelay, getSecret:
     const claims = s ? verifyFileToken(s.secret, req.params.token ?? '', now) : null;
     if (!s || !claims || !relay.fileAllowed(claims)) { fail(); return; }
     try {
-      const found = await readFile(claims);
+      const found = await readCardFile(ctx, owner(), mirror, claims);
       if (!found) { fail(); return; }
       res.set({
         'Content-Type': found.type,
@@ -87,36 +128,6 @@ export function createBrockRouter(ctx: AppContext, relay: BrockRelay, getSecret:
       res.end(found.bytes);
     } catch { fail(); }
   });
-
-  async function readFile(c: FileClaims): Promise<{ type: string; bytes: Buffer; name: string } | null> {
-    const actor = owner();
-    if (c.k === 'img' && typeof c.i === 'number') {
-      const found = await readDecisionImage(ctx, actor, c.d, c.v, c.i);
-      const d = db.prepare('SELECT proposal_json FROM bot_decisions WHERE id=?').get(c.d) as { proposal_json: string };
-      return { type: found.type, bytes: found.bytes, name: (JSON.parse(d.proposal_json) as { images?: { label: string }[] }).images?.[c.i]?.label ?? 'image' };
-    }
-    if (c.k === 'ev' && typeof c.i === 'number') {
-      const found = readDecisionEvidence(ctx, actor, c.d, c.v, c.i);
-      return { type: found.type, bytes: found.bytes, name: found.item.label };
-    }
-    if (c.k === 'blob' && c.h) {
-      const d = db.prepare('SELECT proposal_json FROM bot_decisions WHERE id=? AND version=?').get(c.d, c.v) as { proposal_json: string } | undefined;
-      const a = d && (JSON.parse(d.proposal_json) as { message_delivery?: { payload: { attachments?: { name: string; sha256?: string }[] } } }).message_delivery?.payload.attachments?.find((x) => x.sha256 === c.h);
-      const found = a ? readEvidenceBytes(ctx, c.h) : null;
-      return found && a ? { ...found, name: a.name } : null;
-    }
-    if (c.k === 'tm' && c.m && typeof c.i === 'number') {
-      const d = db.prepare('SELECT * FROM bot_decisions WHERE id=? AND version=?').get(c.d, c.v) as (Decision & { cs_ticket_id: string | null; task_id: string | null }) | undefined;
-      if (!d) return null;
-      const ticket = d.cs_ticket_id ? csTickets.read(d.cs_ticket_id) : d.task_id ? csTickets.ticketForTask(d.task_id) : undefined;
-      const m = ticket ? db.prepare("SELECT * FROM cs_ticket_messages WHERE id=? AND ticket_id=? AND direction<>'note'").get(c.m, ticket.id) as CsTicketMessageRow | undefined : undefined;
-      const a = m ? presentMessage(m).attachments[c.i] : undefined;
-      if (!a?.reference || !attachmentPath(a.reference)) return null;
-      const got = await mirror.fetchAttachment(a.reference);
-      return 'error' in got ? null : { ...got, name: a.name };
-    }
-    return null;
-  }
 
   router.use(express.json({ limit: '64kb' }));
   router.use(jamesAuth(getSecret));

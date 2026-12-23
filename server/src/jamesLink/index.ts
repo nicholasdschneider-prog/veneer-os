@@ -3,6 +3,8 @@ import type { ConversationEvent } from '../runtime/events.js';
 import { createConnectorMailer } from './mail.js';
 import { backfillThreads, getState, setState } from './registry.js';
 import { createJamesRouter } from './routes.js';
+import { createJamesDecisionRouter } from './decisionRoutes.js';
+import { contextMirror } from '../brockRelay/routes.js';
 import { JamesLink } from './service.js';
 import { sendPendingEscalations } from '../scheduled/wakeChains.js';
 
@@ -57,7 +59,7 @@ export function startJamesLink(ctx: AppContext) {
       list: () => ctx.manager.listBuildQueue(),
       move: (jobId, target, actor) => ctx.manager.moveBuild(jobId, target, actor),
       ownerId,
-    }),
+    }, createJamesDecisionRouter(ctx, contextMirror(ctx))),
     stop() { clearInterval(timer); ctx.manager.bus.off('event', onEvent); if (current === link) current = null; },
   };
 }

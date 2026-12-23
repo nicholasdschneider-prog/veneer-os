@@ -180,7 +180,7 @@ describe('API', () => {
 });
 
 describe('push', () => {
-  it('pushes finished work in a James thread as a self-contained v2 item and batches the next within 10 minutes', async () => {
+  it('pushes finished work in a James thread as a self-contained v2 item and batches the next within a minute', async () => {
     veneerReply(A, 'turn-a1', 'Retail updated. FYI the cover-only SKU had no cost.');
     await settle();
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -196,11 +196,11 @@ describe('push', () => {
       thread: { id: A, turn: 4, status: 'open' }, reply: { method: 'POST', body_template: { expected_turn: 4 } },
     });
 
-    clock += 60_000;
+    clock += 30_000;
     veneerReply(A, 'turn-a2', 'Also checked the 24in width?');
     await settle();
-    expect(fetchMock).toHaveBeenCalledTimes(1); // inside the 10-minute window
-    clock += PUSH_GAP_MS;
+    expect(fetchMock).toHaveBeenCalledTimes(1); // inside the one-minute window
+    clock += 60_000;
     await link.tick();
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const second = JSON.parse(fetchMock.mock.calls[1]![1].body);
@@ -649,14 +649,14 @@ describe('usage reduction: only actionable pushes, one daily digest', () => {
     expect(posts()).toHaveLength(1);
   });
 
-  it('does not push a decision Nick already saw in that chat', async () => {
+  it('pushes a card even when Nick already wrote in that chat', async () => {
     clock += PUSH_GAP_MS + 1;
     db.prepare(`INSERT INTO bot_decisions (id, conversation_id, source_key, proposal_key, proposal_json, assignee_id, created_at, updated_at)
                 VALUES ('dec-2', ?, 'case-2', 'p-2', ?, 1, ?, ?)`).run(G, JSON.stringify({ question: 'Reship?' }), new Date(clock - 60_000).toISOString(), new Date(clock - 60_000).toISOString());
     userTurn(G, 'g-nick', 'I see the reship question, give me a minute');
     veneerReply(G, 'g-nick', 'Okay, waiting on your reship answer.');
     await settle();
-    expect(posts()).toHaveLength(0);
+    expect(posts()[0].items).toEqual([expect.objectContaining({ kind: 'decision_for_nick', decision_event: 'opened', question: 'Reship?' })]);
   });
 
   it('pushes the answer to James in a chat he does not follow', async () => {
@@ -840,16 +840,16 @@ describe('scheduled checks push James only when action is needed', () => {
     const beat = link.heartbeatPayload(clock, since);
     const check = (beat.scheduled_checks as Array<Record<string, any>>).find((c) => c.check === `task:${TASK}`)!;
     expect(check).toMatchObject({
-      name: 'Test vendor reply watch', kind: 'scheduled_task', runs: 3, pushed: 2, held_for_digest: 1,
+      name: 'Test vendor reply watch', kind: 'scheduled_task', runs: 3, pushed: 1, held_for_digest: 2,
       how_we_got_here: { purpose: PROMPT },
       last_run: { thread_id: RUN3 },
-      last_actionable: { thread_id: RUN3, reason: 'decision_for_nick' },
+      last_actionable: { thread_id: RUN2, reason: 'question_for_james' },
     });
     expect(check.still_open.map((o: { thread_id: string }) => o.thread_id).sort()).toEqual([RUN2, RUN3].sort());
     expect((beat.scheduled_checks as Array<Record<string, any>>).find((c) => c.check === 'routine:routine-1')).toMatchObject({ runs: 1, pushed: 0 });
     const email = link.digestEmail(beat, []);
     expect(email.text).toContain('Scheduled checks (2):');
-    expect(email.text).toContain('Test vendor reply watch · 3 run(s), 2 pushed, 1 held for this digest');
+    expect(email.text).toContain('Test vendor reply watch · 3 run(s), 1 pushed, 2 held for this digest');
     expect(email.text).toContain('Nick: Approve the fixture vendor credit of $0.00 for TEST-1?');
   });
 });
@@ -918,18 +918,21 @@ describe('push gate (build #1350): allowlist, batching, cap, urgent bypass, inbo
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('caps non-urgent pushes at 12 per ET day with one cap_reached item, and urgent bypasses the cap', async () => {
+  it('caps other pushes at 12 per ET day with one cap_reached item; replies and urgent items bypass the cap', async () => {
     db.prepare('DELETE FROM james_pushes').run();
     for (let i = 0; i < 11; i += 1) batch(clock - (i + 3) * 5 * 60_000);
     // 11 earlier today (all after midnight ET): the next is the 12th and carries cap_reached.
-    veneerReply(T, 't-c1', 'Voicemail transcription works.');
+    await notice('brock_relay_recovered', 'Brock relay recovered: first.');
     await settle();
     expect(items().map((i: { kind: string }) => i.kind)).toEqual(['final_result', 'cap_reached']);
     clock += PUSH_GAP_MS + 1;
-    veneerReply(T, 't-c2', 'Call recording retention set to 30 days.');
+    expect(await notice('brock_relay_recovered', 'Brock relay recovered: second.')).toMatchObject({ status: 'queued' });
     await settle();
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(db.prepare("SELECT kind, push_id FROM james_push_events WHERE conversation_id = ? ORDER BY id DESC LIMIT 1").get(T)).toEqual({ kind: 'capped', push_id: 0 });
+    expect(db.prepare("SELECT kind, push_id FROM james_push_events WHERE conversation_id = ? ORDER BY id DESC LIMIT 1").get(W)).toEqual({ kind: 'final_result', push_id: null });
+    veneerReply(T, 't-c2', 'Call recording retention set to 30 days.');
+    await settle();
+    expect(items().slice(2).map((i: { text: string }) => i.text)).toEqual(['Brock relay recovered: second.', 'Call recording retention set to 30 days.']);
     // A break still goes at once, past the cap and inside the window.
     expect(await notice('brock_relay_alert', 'Brock relay down: 3 events undelivered.')).toMatchObject({ status: 'sent' });
     expect(items().at(-1)).toMatchObject({ kind: 'failure', urgent: true });
@@ -939,7 +942,7 @@ describe('push gate (build #1350): allowlist, batching, cap, urgent bypass, inbo
     const all = await (await api('/api/james/inbox?limit=200')).json();
     expect(all.ok).toBe(true);
     const kinds = all.items.map((i: { kind: string }) => i.kind);
-    expect(kinds).toEqual(expect.arrayContaining(['build_ack', 'progress', 'duplicate', 'wake_chain_stopped', 'approved_action_stuck', 'capped', 'final_result']));
+    expect(kinds).toEqual(expect.arrayContaining(['build_ack', 'progress', 'duplicate', 'wake_chain_stopped', 'approved_action_stuck', 'final_result']));
     expect(all.items.find((i: { kind: string }) => i.kind === 'build_ack')).toMatchObject({ pushed: false, no_reread: true, thread: { id: T } });
     const firstAck = (db.prepare("SELECT MIN(id) AS id FROM james_push_events WHERE conversation_id = ? AND kind = 'build_ack'").get(T) as { id: number }).id;
     const page = await (await api(`/api/james/inbox?since=${firstAck - 1}&limit=2&pushed=0&kinds=build_ack,progress`)).json();
@@ -960,7 +963,7 @@ describe('push gate (build #1350): allowlist, batching, cap, urgent bypass, inbo
     await link.tick();
     db.prepare("UPDATE james_threads SET started_by = 'bot', followed = 1 WHERE conversation_id = ?").run(D2);
     db.prepare("DELETE FROM james_pushes WHERE kind = 'batch'").run();
-    batch(clock - 60_000); // a push just went out: the decision waits for the window
+    batch(clock - 30_000); // a push just went out: the card waits out the minute
     db.prepare(`INSERT INTO bot_decisions (id, conversation_id, source_key, proposal_key, proposal_json, assignee_id, created_at, updated_at)
                 VALUES ('dec-gate', ?, 'c', 'p', '{"question":"Reorder?"}', 1, ?, ?)`).run(D2, new Date(clock).toISOString(), new Date(clock).toISOString());
     veneerReply(D2, 'd2-1', 'Raised a reorder decision.');
@@ -970,7 +973,8 @@ describe('push gate (build #1350): allowlist, batching, cap, urgent bypass, inbo
     clock += PUSH_GAP_MS + 1;
     await settle();
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(db.prepare("SELECT kind, push_id FROM james_push_events WHERE conversation_id = ? AND reason = 'reply'").get(D2)).toEqual({ kind: 'stale', push_id: 0 });
+    expect(db.prepare("SELECT kind, push_id FROM james_push_events WHERE conversation_id = ? AND reason = 'reply'").get(D2)).toEqual({ kind: 'progress', push_id: 0 });
+    expect(db.prepare("SELECT kind, push_id FROM james_push_events WHERE conversation_id = ? AND reason = 'notify'").get(D2)).toEqual({ kind: 'stale', push_id: 0 });
   });
 });
 

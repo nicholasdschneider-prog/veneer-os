@@ -120,7 +120,7 @@ function fileKind(name: string, hint?: string): 'image' | 'document' | 'file' {
 export interface Attachment { id: string; origin: 'card_image' | 'card_evidence' | 'ticket_message' | 'proposed_reply'; kind: 'image' | 'document' | 'file'; name: string; sha256: string | null; url: string | null; expires_at: string | null; unavailable_reason?: string }
 
 /** Every file on the card and its ticket, each as a signed link Brock fetches without a login. */
-export function cardAttachments(db: Database.Database, d: Decision, sign: (claims: Omit<FileClaims, 'd' | 'v' | 'exp'>) => { url: string; expires_at: string }): { attachments: Attachment[]; truncated: boolean } {
+export function cardAttachments(db: Database.Database, d: Decision, sign: (claims: Omit<FileClaims, 'd' | 'v' | 'exp'>) => { url: string; expires_at: string | null }): { attachments: Attachment[]; truncated: boolean } {
   const p = JSON.parse(d.proposal_json) as P;
   const out: Attachment[] = [];
   for (const [i, img] of (p.images ?? []).entries()) {

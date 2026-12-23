@@ -100,11 +100,13 @@ const MoveBuildBody = z.union([
 const BuildsQuery = z.object({ project_id: z.string().trim().min(1).optional() });
 const TestBody = z.object({ thread_id: z.string().min(8), simulate_webhook_failure: z.boolean().optional() });
 
-export function createJamesRouter(db: Database.Database, link: JamesLink, getSecret: (name: string) => string | null, builds?: JamesBuildQueue) {
+export function createJamesRouter(db: Database.Database, link: JamesLink, getSecret: (name: string) => string | null, builds?: JamesBuildQueue, decisions?: express.Router) {
   const router = express.Router();
   router.use(express.json({ limit: '128kb' }));
   router.use(jamesAuth(getSecret));
   router.use(idempotency(db));
+
+  if (decisions) router.use('/decisions', decisions);
 
   router.get('/docs', (_req, res) => { res.json(JAMES_API_DOCS); });
 
