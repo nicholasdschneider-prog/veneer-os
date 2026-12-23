@@ -1,11 +1,15 @@
+import express, { type Router } from 'express';
 import type { AppContext } from '../context.js';
+import type { MoveBuildActor, MoveBuildTarget } from '../buildQueue/coordinator.js';
 import type { ConversationEvent } from '../runtime/events.js';
 import { createConnectorMailer } from './mail.js';
 import { backfillThreads, getState, setState } from './registry.js';
-import { createJamesRouter } from './routes.js';
+import { createJamesRouter, JAMES_API_KEY_NAME } from './routes.js';
 import { createJamesDecisionRouter } from './decisionRoutes.js';
 import { contextMirror } from '../brockRelay/routes.js';
 import { JamesLink } from './service.js';
+import { maskResponses, SecretScrubber } from './ui/scrub.js';
+import { createUiGateway } from './ui/gateway.js';
 import { sendPendingEscalations } from '../scheduled/wakeChains.js';
 
 const TICK_MS = 60_000;
@@ -15,7 +19,7 @@ let current: JamesLink | null = null;
 export const currentJamesLink = () => current;
 
 /** Wire the James link into the web service: registry backfill, bus stamping, the minute tick, and the API router. */
-export function startJamesLink(ctx: AppContext) {
+export function startJamesLink(ctx: AppContext, api: Router) {
   const db = ctx.db;
   if (!getState(db, 'backfill_v1')) {
     const count = backfillThreads(db);
@@ -35,6 +39,7 @@ export function startJamesLink(ctx: AppContext) {
     now: () => Date.now(),
     publicOrigin: ctx.config.appPublicOrigin ?? null,
     postToChat: async (conversationId, text) => ctx.manager.postMessage(conversationId, text, ownerId()),
+    steerToChat: async (conversationId, text) => ctx.manager.steerMessage(conversationId, text, ownerId()),
     statusOf: (conversationId) => ctx.manager.statusOf(conversationId),
     stopBrowser: async (conversationId) => ctx.manager.veneerBrowserConversationStop?.(ownerId(), conversationId),
     log: (message) => console.warn(message),
@@ -53,13 +58,20 @@ export function startJamesLink(ctx: AppContext) {
       .finally(() => { running = false; });
   }, TICK_MS);
   timer.unref?.();
+  const scrubber = new SecretScrubber(ctx);
+  void scrubber.ready();
+  const router = express.Router();
+  router.use(maskResponses(scrubber));
+  const builds = {
+    list: () => ctx.manager.listBuildQueue(),
+    move: (jobId: number, target: MoveBuildTarget, actor: MoveBuildActor) => ctx.manager.moveBuild(jobId, target, actor),
+    ownerId,
+  };
+  const ui = createUiGateway(ctx, () => api, { scrubber, hashKey: () => getSecret(JAMES_API_KEY_NAME) });
+  router.use(createJamesRouter(db, link, getSecret, builds, createJamesDecisionRouter(ctx, contextMirror(ctx)), ui));
   return {
     link,
-    router: createJamesRouter(db, link, getSecret, {
-      list: () => ctx.manager.listBuildQueue(),
-      move: (jobId, target, actor) => ctx.manager.moveBuild(jobId, target, actor),
-      ownerId,
-    }, createJamesDecisionRouter(ctx, contextMirror(ctx))),
+    router,
     stop() { clearInterval(timer); ctx.manager.bus.off('event', onEvent); if (current === link) current = null; },
   };
 }

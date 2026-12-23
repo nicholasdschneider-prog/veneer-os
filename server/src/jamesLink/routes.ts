@@ -5,6 +5,8 @@ import type Database from 'better-sqlite3';
 import { getThread, listThreads, resolveThreadId, threadMessages, setFollowed, STARTED_BY, THREAD_STATUSES } from './registry.js';
 import type { JamesLink } from './service.js';
 import { JAMES_API_DOCS } from './docs.js';
+import { describeRule } from './ui/gateway.js';
+import { ALLOWED } from './ui/rules.js';
 import { idempotency } from './idempotency.js';
 import { APPROVED_ACTION_STATES, ApprovedActionError, approvedActionView } from './approvedActions.js';
 import type { BuildQueueRow } from '../db/db.js';
@@ -69,7 +71,7 @@ const ApprovedActionBody = z.object({
   order_ref: z.string().trim().min(1).max(64).optional(),
   ticket_ref: z.string().trim().min(1).max(64).optional(),
 }).strict();
-const ReplyBody = z.object({ expected_turn: z.number().int().min(0), text: z.string().trim().min(1).max(20_000), approved_action: ApprovedActionBody.optional() });
+const ReplyBody = z.object({ expected_turn: z.number().int().min(0), text: z.string().trim().min(1).max(20_000), approved_action: ApprovedActionBody.optional(), steer: z.boolean().optional() });
 const ApprovedListQuery = z.object({
   state: z.string().optional(),
   thread_id: z.string().optional(),
@@ -100,15 +102,18 @@ const MoveBuildBody = z.union([
 const BuildsQuery = z.object({ project_id: z.string().trim().min(1).optional() });
 const TestBody = z.object({ thread_id: z.string().min(8), simulate_webhook_failure: z.boolean().optional() });
 
-export function createJamesRouter(db: Database.Database, link: JamesLink, getSecret: (name: string) => string | null, builds?: JamesBuildQueue, decisions?: express.Router) {
+export function createJamesRouter(db: Database.Database, link: JamesLink, getSecret: (name: string) => string | null, builds?: JamesBuildQueue, decisions?: express.Router, ui?: express.Router) {
   const router = express.Router();
+  const auth = jamesAuth(getSecret);
+  // The owner gateway has its own body sizes, idempotency rules and log.
+  if (ui) router.use('/ui', auth, ui);
   router.use(express.json({ limit: '128kb' }));
-  router.use(jamesAuth(getSecret));
+  router.use(auth);
   router.use(idempotency(db));
 
   if (decisions) router.use('/decisions', decisions);
 
-  router.get('/docs', (_req, res) => { res.json(JAMES_API_DOCS); });
+  router.get('/docs', (_req, res) => { res.json({ ...JAMES_API_DOCS, ui: { ...JAMES_API_DOCS.ui, routes: [...ALLOWED.values()].map(describeRule) } }); });
 
   router.get('/projects', (_req, res) => {
     const projects = db.prepare(
@@ -190,7 +195,7 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
   router.post('/threads/:id/reply', (req, res) => {
     const body = ReplyBody.safeParse(req.body);
     if (!body.success) { res.status(400).json({ ok: false, error: 'expected_turn (integer) and text are required; approved_action {approval_quote, action?, order_ref?, ticket_ref?} is optional' }); return; }
-    void link.postReply(req.params.id, body.data.expected_turn, body.data.text, 'james_api', body.data.approved_action).then((result) => {
+    void link.postReply(req.params.id, body.data.expected_turn, body.data.text, 'james_api', body.data.approved_action, body.data.steer).then((result) => {
       if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
       res.json(result);
     }).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));

@@ -272,9 +272,9 @@ describe('James decision cards', () => {
     } finally { rmSync(old, { recursive: true, force: true }); }
   });
 
-  it('documents version 9', async () => {
+  it('documents the current version', async () => {
     const { body } = await get('/docs');
-    expect(body.version).toBe(9);
+    expect(body.version).toBe(10);
     expect(body.endpoints.filter((e: any) => e.path.startsWith('/decisions'))).toHaveLength(6);
   });
 });

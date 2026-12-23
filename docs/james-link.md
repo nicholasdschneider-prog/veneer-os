@@ -71,7 +71,7 @@ the owner login for this path only.
 | `GET /threads?started_by=james&waiting_on=james\|veneer&status=a,b&james=1&q=&limit=&offset=` | list (archived excluded unless asked; `waiting_on_james=1` still works) |
 | `GET /threads/:id` | thread plus its last 20 messages; every thread view carries `project_id` and `project {id, name, slug}` (null = unfiled) |
 | `GET /threads/:id/messages?limit=1-100&before=<ISO>` | older pages; follow `next_before` until it is null |
-| `POST /threads/:id/reply {expected_turn, text}` | posts into the chat; 409 `stale_turn` with `current_turn` if behind |
+| `POST /threads/:id/reply {expected_turn, text, steer?}` | posts into the chat; 409 `stale_turn` with `current_turn` if behind |
 | `POST /threads/:id/close` / `archive` / `reopen` `{expected_turn?}` | status change; archive waits while a reply is being written |
 | `POST /threads/:id/follow {follow}` | follow or unfollow |
 | `POST /test-push {thread_id, simulate_webhook_failure?}` | immediate test push |
@@ -110,6 +110,29 @@ Nick approved James answering any card for him, money cards included, with Nick'
 - `james_decision_cards` holds the last version and status James was told about. It is compared with `bot_decisions`
   after every bot turn and once a minute, so events survive a restart. Cards already open when the migration ran were
   seeded without an event. James's own answers are not echoed back.
+
+## Owner gateway (Phase 2 of UI parity, 2026-12-23)
+
+`/api/james/ui/<path>` runs the web app's own API route as Nick. Code: `server/src/jamesLink/ui/`, migration
+`0211_james_ui_gateway.sql`, tests `server/test/jamesUi.test.ts`.
+
+- One API router serves both the web app and James. `routeTable.ts` asks that router which route a path reaches, the
+  route must be on the allowlist (`rulesCore.ts`, `rulesBots.ts`, `rulesWorkspace.ts`), then the same request is handed
+  over. `identity.ts` marks the request object as the owner's on the server; identity, cookie and agent-token headers are
+  dropped. **A new app route fails the test until it is added to a rules file, allowed or denied with a reason.**
+- `GET /ui/routes` and `GET /docs` list routes, body shapes and what is not available. `GET /ui/activity` is the
+  permanent log (`james_ui_actions`): when, route, target, status, refusal, Nick's quote; never bodies.
+- Every change needs an `Idempotency-Key`. Replays return the stored response, or a receipt when it was over 32 KB or the
+  route is `sensitive`. The stored request hash is keyed. Limits: 120 calls a minute, 4 at once.
+- `quote` routes (tool approvals, bot questions, message drafts, standing policies, money, calendar invitations,
+  login grants) need `nick_quote`. `mark` puts "[From James, acting for Nick]" on text others read as the author's.
+- Decision cards, posting into a chat as Nick, raw transcripts and bot-only routes are denied. `POST /threads/:id/reply`
+  takes `steer: true` to reach a reply being written. Admin, connectors and secrets come in Phase 3.
+- Files (`fileAccess.ts`): an allowlist of folders, checked on the given and the real path; hidden, key, database and
+  secret-named files are refused; a file is scanned for secret values before it is opened. Writes are documents only.
+- `scrub.ts` masks known secret values (every Doppler project and config the Mac's CLI can read, refreshed every 15
+  minutes in memory; the env files; Veneer's token stores) and secret-shaped text in every answer of James's whole API.
+  Until those values have loaded once, files are not opened.
 
 ## Bot-to-James notification (build #778, 2026-10-13)
 

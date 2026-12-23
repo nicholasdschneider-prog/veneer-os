@@ -33,6 +33,7 @@ import { ensureFileSyncBackfill, syncConversationFiles } from './files/generated
 import { createApiRouter } from './routes/api.js';
 import { createComposioWebhookRouter } from './routes/composioWebhook.js';
 import { startJamesLink } from './jamesLink/index.js';
+import { withGatewayIdentity } from './jamesLink/ui/identity.js';
 import { startBrockRelay } from './brockRelay/index.js';
 import { startRestartNotices } from './ops/restartNotices.js';
 import { createAutoshipVerifierRouter } from './bots/verifierRoutes.js';
@@ -146,7 +147,7 @@ const baseResolveIdentity = createIdentityResolver(config);
 // human identity. A valid token resolves to the token-holder's email exactly
 // like a verified human identity would, so every downstream authorization
 // check (member/owner/consultant scoping) applies unchanged.
-const resolveIdentity: IdentityResolver = async (req) => {
+const resolveIdentity: IdentityResolver = withGatewayIdentity(async (req) => {
   const agentToken = String(req.headers['x-vp-agent-token'] ?? '').trim();
   if (agentToken) {
     const tokenCtx = resolveAgentTokenContext(db, agentToken);
@@ -159,7 +160,7 @@ const resolveIdentity: IdentityResolver = async (req) => {
     } satisfies Identity;
   }
   return baseResolveIdentity(req);
-};
+});
 
 const ctx: AppContext = {
   config,
@@ -216,7 +217,9 @@ const app = express();
 app.disable('x-powered-by');
 app.use('/webhooks/bot-events', createBotEventsWebhook(ctx));
 const stopBotWorkflows = startBotWorkflows(ctx);
-const jamesLink = startJamesLink(ctx);
+// One API router serves the web app and James's owner gateway (/api/james/ui).
+const apiRouter = createApiRouter(ctx);
+const jamesLink = startJamesLink(ctx, apiRouter);
 const brockRelay = startBrockRelay(ctx);
 const restartNotices = startRestartNotices(ctx);
 app.get('/healthz', async (_req, res) => {
@@ -257,7 +260,7 @@ app.use('/api/autoship/verifier', createAutoshipVerifierRouter({ db, config }));
 app.use('/api/james/brock', brockRelay.router);
 app.use('/api/james', jamesLink.router);
 app.use(REMOTE_MCP_PROXY_PATH, createRemoteMcpProxyRouter(ctx, ctx.remoteMcp, (slug) => connectorDef(slug)?.remoteMcp?.url ?? null));
-app.use('/api', createApiRouter(ctx));
+app.use('/api', apiRouter);
 // Cloudflare-runtime apps are intercepted at the edge. Local-runtime apps have
 // no Worker route, fall through the tunnel, and are authenticated + proxied here.
 app.use('/tools', createLocalMiniAppsRouter(ctx));

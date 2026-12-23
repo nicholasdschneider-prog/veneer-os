@@ -3019,7 +3019,7 @@ export function createApiRouter(ctx: AppContext): Router {
         last_error: string | null;
         updated_at: string;
       }[];
-      const files = listGeneratedFiles(ctx, req.user!, req.agentConversationId).filter((file) => file.conversationId === row.id);
+      const files = listGeneratedFiles(ctx, req.user!, req.agentConversationId, row.id);
       const artifacts = [
         ...pages.map((page) => ({
           type: 'page' as const,

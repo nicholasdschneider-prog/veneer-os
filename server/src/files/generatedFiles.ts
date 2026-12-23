@@ -209,15 +209,15 @@ function toView(row: GeneratedFileJoinRow, size: number, mtimeMs: number): Gener
  * Chat files follow chat visibility. Unlinked files keep the earlier behavior:
  * members see their own rows, while administrators can see all unlinked rows.
  */
-export function listGeneratedFiles(ctx: AppContext, user: UserRow, sourceId?: string): GeneratedFileView[] {
+export function listGeneratedFiles(ctx: AppContext, user: UserRow, sourceId?: string, conversationId?: string): GeneratedFileView[] {
   const { db } = ctx;
   const visibilityWhere = user.role === 'member'
     ? ` WHERE (c.visibility = 'team' OR c.user_id = ? OR (c.id IS NULL AND g.user_id = ?)) AND ${businessScopeSql(user)}`
     : ` WHERE (c.visibility = 'team' OR c.user_id = ? OR c.id IS NULL) AND ${businessScopeSql(user)}`;
   const visibilityParams = user.role === 'member' ? [user.id, user.id] : [user.id];
   const rows = db
-    .prepare(`${SELECT_JOIN}${visibilityWhere} AND ${businessAgentSql(db, sourceId)} ORDER BY g.mtime_ms DESC`)
-    .all(...visibilityParams) as GeneratedFileJoinRow[];
+    .prepare(`${SELECT_JOIN}${visibilityWhere} AND ${businessAgentSql(db, sourceId)}${conversationId ? ' AND g.conversation_id = ?' : ''} ORDER BY g.mtime_ms DESC`)
+    .all(...visibilityParams, ...(conversationId ? [conversationId] : [])) as GeneratedFileJoinRow[];
   const del = db.prepare('DELETE FROM generated_files WHERE id = ?');
   const views: GeneratedFileView[] = [];
   for (const row of rows) {
@@ -232,6 +232,17 @@ export function listGeneratedFiles(ctx: AppContext, user: UserRow, sourceId?: st
   }
   views.sort((a, b) => b.mtime - a.mtime);
   return views;
+}
+
+/** One page of an administrator's list, newest first, straight from the registry: files gone from disk are left out, not cleaned up. */
+export function pageGeneratedFiles(ctx: AppContext, user: UserRow, page: { limit: number; offset: number; name?: string }): { rows: GeneratedFileView[]; more: boolean } {
+  const rows = ctx.db
+    .prepare(`${SELECT_JOIN} WHERE (c.visibility = 'team' OR c.user_id = ? OR c.id IS NULL) AND ${businessScopeSql(user)}${page.name ? ' AND instr(lower(g.name), lower(?)) > 0' : ''} ORDER BY g.mtime_ms DESC, g.id LIMIT ? OFFSET ?`)
+    .all(user.id, ...(page.name ? [page.name] : []), page.limit + 1, page.offset) as GeneratedFileJoinRow[];
+  const views = rows.slice(0, page.limit).flatMap((row) => {
+    try { const st = fs.statSync(row.path); return [toView(row, st.size, Math.round(st.mtimeMs))]; } catch { return []; }
+  });
+  return { rows: views, more: rows.length > page.limit };
 }
 
 /**

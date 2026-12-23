@@ -367,6 +367,11 @@ export class DopplerRuntime {
     return typeof value === 'string' && value.trim() ? value.trim() : null;
   }
 
+  /** Every loaded name and value, in memory only: for masking values out of responses. */
+  secretEntries(): IterableIterator<[string, string]> {
+    return this.values.entries();
+  }
+
   status(): DopplerRuntimeStatus {
     return { ...this.state };
   }

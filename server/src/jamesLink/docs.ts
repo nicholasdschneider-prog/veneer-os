@@ -1,7 +1,7 @@
 /** Served at GET /api/james/docs: every endpoint, for James and his Grok Bot. */
 export const JAMES_API_DOCS = {
   name: 'Veneer James API',
-  version: 9,
+  version: 10,
   base_url: 'https://nicksworld.dev/api/james',
   auth: 'Authorization: Bearer <key>. The key is the Doppler secret VENEER_JAMES_API_KEY (project main, config prd). 30 failed attempts in a minute get 429.',
   idempotency: 'Send an Idempotency-Key header (8-200 printable characters) on any POST. A retry with the same key and body returns the stored response with the header Idempotent-Replay: true and posts nothing. The same key with a different body is 409 idempotency_conflict; a key still running is 409 idempotency_in_progress. Keys are kept 30 days. Server errors are not stored, so retrying them runs again.',
@@ -13,7 +13,7 @@ export const JAMES_API_DOCS = {
     { method: 'POST', path: '/threads', body: '{project_id, title, text}', description: 'Start a new thread in a project (that project\'s default agent and tools). project_id is required (400 project_id_required; 400 unknown_project). James\'s text is turn 1; James follows the thread for pushes. 201 with thread_id, turn and thread (including project_id and project).' },
     { method: 'GET', path: '/threads/{id}', description: 'One thread (full id or unique 8+ character prefix) and its last 20 messages, oldest first. Each message has turn, role, direction, via, at, text, source (ledger since go-live; history before it, with turn null and role user|assistant).' },
     { method: 'GET', path: '/threads/{id}/messages', query: 'limit=1-100 (default 20), before=<ISO time>', description: 'Page further back; pass next_before as before until it is null.' },
-    { method: 'POST', path: '/threads/{id}/reply', body: '{expected_turn, text, approved_action?}', description: 'Post into the thread as James. 409 stale_turn if behind, 409 thread_archived if archived (reopen first). In a registered bot\'s chat, approved_action works as on /bots/{bot}/message.' },
+    { method: 'POST', path: '/threads/{id}/reply', body: '{expected_turn, text, approved_action?, steer?}', description: 'Post into the thread as James. steer: true hands the message to the reply being written now instead of waiting for it to end. 409 stale_turn if behind, 409 thread_archived if archived (reopen first). In a registered bot\'s chat, approved_action works as on /bots/{bot}/message.' },
     { method: 'POST', path: '/threads/{id}/close', body: '{expected_turn?}', description: 'Mark done. Done threads archive themselves after 7 quiet days.' },
     { method: 'POST', path: '/threads/{id}/archive', body: '{expected_turn?}', description: 'Archive (nothing is deleted). 409 thread_working while Veneer is mid-reply.' },
     { method: 'POST', path: '/threads/{id}/reopen', body: '{expected_turn?}', description: 'Back to open, and unarchive the chat.' },
@@ -37,8 +37,20 @@ export const JAMES_API_DOCS = {
     { method: 'POST', path: '/brock/webhook-config', body: '{url, secret} + Idempotency-Key (required)', description: 'Brock relay, write-only: saves Brock\'s webhook URL (https) and secret (24-200 printable characters) to Doppler main/prd as BROCK_RELAY_WEBHOOK_URL / BROCK_RELAY_WEBHOOK_SECRET, effective without a restart. Never echoes, logs or returns the secret; returns {ok, url, secret_length, secret_sha256_prefix}. Works in every mode and never changes BROCK_RELAY_MODE.' },
     { method: 'GET', path: '/brock/cards', description: 'Brock relay: cards currently active on Brock. GET /brock/cards/{id} returns the current card with freshly signed attachment links, or card null once resolved.' },
     { method: 'POST', path: '/brock/test-card', body: '{with_attachments?}', description: 'Brock relay: raise a dummy card (PNG + PDF, no customer, ticket or order) in the BROCK_RELAY_TEST_CHAT_ID chat for an end-to-end check.' },
+    { method: 'GET', path: '/ui/routes', query: 'area=<name> (optional)', description: 'Everything Nick can do in the web app that you can do here: method, path, area, summary, query, body and needs_nick_quote for each route, plus the routes that are not available, with the reason and what to use instead. Also in this document under ui.routes.' },
+    { method: 'GET|POST|PUT|PATCH|DELETE', path: '/ui/{path}', description: 'Runs the web app\'s own route as Nick. See ui in this document.' },
+    { method: 'GET', path: '/ui/activity', query: 'limit=1-200 (default 50), before=<id>', description: 'The permanent log of every change you made through /ui: when, route, target, status, refusal reason and Nick\'s quote. Never bodies.' },
     { method: 'POST', path: '/test-push', body: '{thread_id, simulate_webhook_failure?}', description: 'Send a test push for a thread now; simulate_webhook_failure exercises the immediate email fallback (test pushes are never held for the digest).' },
   ],
+  ui: {
+    changes: 'Every POST, PUT, PATCH and DELETE under /ui needs an Idempotency-Key header. A replay returns the first response when it was small and not sensitive, otherwise a receipt with replayed: true. Routes with needs_nick_quote record Nick\'s consent and need nick_quote (his exact words) in the JSON body; it is optional on the others.',
+    lists: 'Long lists take limit and offset and return total and next_offset. At most 120 calls a minute and 4 at once (429 slow_down). Cards and threads are pushed to you, so never poll for them.',
+    your_words: 'Text you post in rooms, huddles, notes and tasks starts with "[From James, acting for Nick]". Posting into a chat as Nick is not possible; use /threads/{id}/reply.',
+    refusals: '403 not_available: the route is not open to you (reason, instead). 403 refused: this request is not allowed (detail). 404 unknown_route.',
+    files: 'Project folders, uploads, and Desktop, Documents, Downloads, Pictures, Movies, Music. Hidden files, key and database files, names that say they hold secrets, and files whose text holds a secret value are refused. Only documents can be written (md, txt, csv, tsv, rtf, html, svg, log, srt, vtt, ics, vcf), never scripts, settings or Veneer\'s own source.',
+    secrets: 'Secret values are never returned; anything that looks like one is replaced by [secret hidden].',
+    urls: 'A url in a response that starts with /api/ is called here as /api/james/ui/ plus the rest.',
+  },
   webhook: {
     request: 'POST JSON to JAMES_WEBHOOK_URL with Authorization: Bearer <JAMES_WEBHOOK_KEY>, X-Veneer-Signature: sha256=<HMAC-SHA256 of the raw body keyed with JAMES_WEBHOOK_KEY>, Idempotency-Key: veneer-james-push-<push_id>.',
     types: {

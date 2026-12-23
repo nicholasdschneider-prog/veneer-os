@@ -61,6 +61,8 @@ export interface JamesLinkDeps {
   publicOrigin: string | null;
   /** Post James's text into the chat as an ordinary human message. */
   postToChat(conversationId: string, text: string): Promise<{ disposition?: string }>;
+  /** The same, but handed to the reply being written now when there is one. */
+  steerToChat?(conversationId: string, text: string): Promise<{ disposition?: string }>;
   statusOf(conversationId: string): Promise<string>;
   /** Stop the chat's browser before a project move drops its project-scoped profile binding. */
   stopBrowser?(conversationId: string): Promise<unknown>;
@@ -280,7 +282,7 @@ export class JamesLink {
   }
 
   // ── James's actions ───────────────────────────────────────────────────────
-  async postReply(idOrPrefix: string, expectedTurn: number | undefined, text: string, via = 'james_api', approvedAction?: ApprovedActionInput | null) {
+  async postReply(idOrPrefix: string, expectedTurn: number | undefined, text: string, via = 'james_api', approvedAction?: ApprovedActionInput | null, steer = false) {
     const id = resolveThreadId(this.db, idOrPrefix);
     const thread = id ? getThread(this.db, id) : undefined;
     if (!id || !thread) return { ok: false as const, status: 404, error: 'thread_not_found' };
@@ -318,7 +320,7 @@ export class JamesLink {
     try {
       this.db.prepare('UPDATE james_threads SET james_pending_since = ?, james_answer_turn_id = NULL WHERE conversation_id = ?')
         .run(iso(this.deps.now()), id);
-      const posted = await this.deps.postToChat(id, body);
+      const posted = await (steer && this.deps.steerToChat ? this.deps.steerToChat(id, body) : this.deps.postToChat(id, body));
       return { ok: true as const, thread_id: id, turn: stamped.turn, thread: this.summary(getThread(this.db, id)!), disposition: posted.disposition ?? 'posted', ...(approved ? { approved_action: approved } : {}) };
     } catch (err) {
       // Undo the stamp so James can retry at the same turn.
