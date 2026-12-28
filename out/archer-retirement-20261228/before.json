@@ -1,0 +1,361 @@
+{
+ "others": 6411,
+ "chats": [
+  {
+   "id": "f4131f81-27c5-4332-902a-a0d9873dfeb9",
+   "archived": 0,
+   "pin_order": null
+  },
+  {
+   "id": "18206e0c-09c3-48ad-b452-806116d7d98d",
+   "archived": 0,
+   "pin_order": null
+  },
+  {
+   "id": "2a246783-6777-4ce2-a85f-95c8085cb614",
+   "archived": 0,
+   "pin_order": null
+  },
+  {
+   "id": "4b6b9d0a-5c39-4603-8896-c0aaf2b0a2b3",
+   "archived": 0,
+   "pin_order": null
+  },
+  {
+   "id": "5d0f341d-b8f5-42ea-b747-ebe144ee9eb0",
+   "archived": 0,
+   "pin_order": null
+  },
+  {
+   "id": "5d50e982-58a1-448b-b2d9-a69762f7a1bd",
+   "archived": 0,
+   "pin_order": null
+  },
+  {
+   "id": "85b11028-c303-4fd5-867c-25d652f4578d",
+   "archived": 0,
+   "pin_order": null
+  },
+  {
+   "id": "98c937bd-b085-4a0d-8d4a-56fc8f28857b",
+   "archived": 0,
+   "pin_order": null
+  },
+  {
+   "id": "992bbd38-44b5-452f-b194-c874272aa470",
+   "archived": 0,
+   "pin_order": null
+  },
+  {
+   "id": "b85c6aee-df0e-4fa9-b1dc-bb3310ba3679",
+   "archived": 0,
+   "pin_order": null
+  },
+  {
+   "id": "f46253a6-a23d-45e2-b91e-fbf684cff584",
+   "archived": 0,
+   "pin_order": null
+  },
+  {
+   "id": "f5445d9b-6e1f-43a8-aea0-5af292a90cd7",
+   "archived": 0,
+   "pin_order": null
+  }
+ ],
+ "james": [
+  {
+   "conversation_id": "0180e3ba-3010-4edb-a2ed-936fd057b61a",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "018dfa0b-d7e7-454b-9fc9-57c74a9bda19",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "12656b05-5456-4fb2-b526-66a96feffbbc",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "18206e0c-09c3-48ad-b452-806116d7d98d",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "2979f52d-c39f-4385-8c4e-6a9efb22618c",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "2a246783-6777-4ce2-a85f-95c8085cb614",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "2bf43826-5adc-41b1-b042-4b9def1595eb",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "302e6e97-d818-435e-8f85-c8d9ff71c90c",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "37d22979-d08c-4464-b7b4-7255fae05e63",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "3da58dd1-d304-4021-8b9b-b7fe6414be79",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "44adbb22-ea9d-4ae2-a599-ca9fa0e8c65e",
+   "status": "waiting_on_veneer",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "49fd68c6-077b-40ce-b6a5-cb7d5c99a252",
+   "status": "waiting_on_veneer",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "4b6b9d0a-5c39-4603-8896-c0aaf2b0a2b3",
+   "status": "waiting_on_veneer",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "4e1cebaa-4313-48a0-bf7d-8fccd2d54d0d",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "52c74768-1ad1-4e65-81e6-1728579bdacb",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "5d0f341d-b8f5-42ea-b747-ebe144ee9eb0",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "5d50e982-58a1-448b-b2d9-a69762f7a1bd",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "5ee878c6-0382-40ac-a73f-791dfbea24e9",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "63806fd8-e124-47bc-a7c5-27d7618b14ce",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "79f5eb6c-81cf-4cad-9d51-c8574adab756",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "7aed3315-35ed-4e8b-a458-a16404137b5d",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "7b0a9cde-21f0-4f24-8cbf-f6911cb87066",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "7d2fd0de-2a5e-4a4b-9243-a987fe4f7557",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "80e6830c-26ef-4f9a-8248-3b6a7e1b99cf",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "85b11028-c303-4fd5-867c-25d652f4578d",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "98c937bd-b085-4a0d-8d4a-56fc8f28857b",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "992bbd38-44b5-452f-b194-c874272aa470",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "a3147c9c-0b20-4dc6-81c2-155765f862f3",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "a54904b5-45d6-46c6-9aa4-30fcbec1e329",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "abf3d7a1-feb4-47a2-aa77-978017953437",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "b19bd99f-7c7c-4971-bb9e-25d19c213e07",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "b655ffff-3f6f-4e98-94de-cdbab54d2f6f",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "b68134bb-9a17-408c-a202-d8405c68923e",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "b8372817-f246-4026-96d2-c549bdcd2529",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "b85c6aee-df0e-4fa9-b1dc-bb3310ba3679",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "bac2c5c4-1824-4db6-b515-0645abef2643",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "ca7eaeda-d806-4645-9fd3-9a80c5a69387",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "d0da8d79-d23d-49bc-8be2-45c73a665fbb",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "d27329a5-7c88-4333-aac7-89bd2b7b4628",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "e0cbc39f-023e-447b-ab81-c260c4f0ff29",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "e3361c78-de3f-49e0-b74d-9c9d689c88dc",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "e441d1a8-4d23-4c3a-8424-1c01c2e788e2",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "ebdb4603-78d7-4933-a33b-94afb8b6c684",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "f4131f81-27c5-4332-902a-a0d9873dfeb9",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "f46253a6-a23d-45e2-b91e-fbf684cff584",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "f5445d9b-6e1f-43a8-aea0-5af292a90cd7",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "f5ebc7ef-a5ca-40e9-9d6c-56f5edfdd812",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "fd4a0c86-1979-4f1d-96fb-87ffc272d195",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  },
+  {
+   "conversation_id": "fd8bedff-6246-447c-93a0-cb08b2c4546f",
+   "status": "open",
+   "done_at": null,
+   "question_since": null
+  }
+ ]
+}
