@@ -5,11 +5,18 @@ supplier table, open items and the spec. James puts a project up with one call a
 It is separate from the Live Call HUD. Code: `server/src/stage/`, contract `contract.ts` (mirrored in
 `web/src/lib/stageTypes.ts`), migration `0215_james_stage.sql`, tests `server/test/liveStage.test.ts`.
 
+## Pages
+
+Both are for the owner's login only and have no navigation (`web/src/screens/LiveStage.tsx`).
+
+- `https://nicksworld.dev/#/stage`: the project James has up now.
+- `https://nicksworld.dev/#/brief/<thread_id>`: one project, permanently.
+
 ## Routes
 
 | Route | Who | Effect |
 |---|---|---|
-| `POST /api/james/stage` | James (bearer key) | put a project up, or change what it shows; returns the stage |
+| `POST /api/james/stage` | James (bearer key) | put a project up, or change what it shows; returns the stage, documents by name only |
 | `GET /api/james/stage` | James | what the stage shows |
 | `GET /api/james/brief/:thread_id` | James | one thread's brief, on the stage or not |
 | `GET /api/stage` | Nick, signed in | `StageView` |

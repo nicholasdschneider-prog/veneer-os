@@ -240,8 +240,11 @@ describe('live stage', () => {
       const sent = await post({ thread_id: A });
       expect(JSON.stringify(sent.body)).not.toMatch(/Hidden|password|very-private/);
       expect(sent.body.brief).toMatchObject({ table: null, catches: [], documents: [{ name: 'Plan' }], images: [{ url: 'out/s/ok.png' }] });
-      expect((await james('/stage')).body).toEqual(sent.body);
-      expect((await james(`/brief/${A}`)).body.brief).toEqual(sent.body.brief);
+      const read = (await james('/stage')).body;
+      // The reply to a POST lists documents by name; reading returns their text.
+      expect(read.brief.documents[0].markdown).toBeTruthy();
+      expect({ ...read, brief: { ...read.brief, documents: read.brief.documents.map(({ name, path }: any) => ({ name, path })) } }).toEqual(sent.body);
+      expect((await james(`/brief/${A}`)).body.brief).toEqual(read.brief);
       expect((await stage()).brief).toMatchObject({ table: { rows: [['Hidden Co', '1']] }, catches: ['Hidden risk'], documents: [{ name: 'Notes' }, { name: 'Plan' }] });
       expect((await stage()).brief!.images).toHaveLength(2);
       const own = await post({ images: [{ url: path.join(tmp, 'home/.ssh/key.png') }, { url: 'out/s/password list.png' }, { url: 'out/s/ok.png', price: '$5' }] });
