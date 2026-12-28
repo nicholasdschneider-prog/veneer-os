@@ -47,6 +47,7 @@ import {
 } from './lib/projectFilesRoute';
 import { clearLegacyTerminalPin, isLegacyTerminalPinned } from './lib/pinnedTerminal';
 import { DEFAULT_WORKSPACE_NAVIGATION, miniAppIdFromPath } from './lib/navigation';
+import { stageRoute } from './lib/stage';
 import { useFloatingDesktop } from './components/desktop/FloatingDesktop';
 import { ProjectBrowserPanel } from './components/browser/ProjectBrowserPanel';
 
@@ -56,6 +57,7 @@ const LiveVoice = lazy(() => import('./screens/LiveVoice').then(module => ({ def
 const CallHud = lazy(() => import('./screens/CallHud').then(module => ({ default: module.CallHud })));
 const CallHudDetail = lazy(() => import('./screens/CallHudDetail').then(module => ({ default: module.CallHudDetail })));
 const CallHudLive = lazy(() => import('./screens/CallHudLive').then(module => ({ default: module.CallHudLive })));
+const LiveStage = lazy(() => import('./screens/LiveStage').then(module => ({ default: module.LiveStage })));
 
 const SETTINGS_ALIASES: Record<string, { section: Exclude<SettingsSection, 'index'>; tab?: string }> = {
   accounts: { section: 'providers', tab: 'providers' },
@@ -355,6 +357,11 @@ export function App() {
   const callsMatch = /^#\/calls(?:\/([^/]+))?$/.exec(routePath);
   if (callsMatch && role !== 'owner') { navigate('#/'); return null; }
   if (callsMatch?.[1] === 'live') return <Suspense fallback={null}><CallHudLive projectId={params.get('project')} contactId={params.get('contact')} /></Suspense>;
+
+  // Nick's live stage, and the same page for one project. Read-only, no navigation, the owner's alone.
+  const stage = stageRoute(routePath);
+  if (stage && role !== 'owner') { navigate('#/'); return null; }
+  if (stage) return <Suspense fallback={null}><LiveStage key={stage.threadId ?? 'stage'} threadId={stage.threadId} /></Suspense>;
 
   // Which primary-nav item is active. Settings, plus the admin screens reached
   // from within it (terminal included), all count as "settings"; everything
