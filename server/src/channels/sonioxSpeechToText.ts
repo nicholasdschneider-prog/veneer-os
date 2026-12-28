@@ -4,9 +4,9 @@ import { DEFAULT_VOICE_VOCABULARY_TERMS } from './voiceSettings.js';
 /**
  * Soniox realtime dictation. The browser keeps speaking the neutral /ws/stt
  * protocol (base64 PCM16 frames up, partial/committed transcripts down); this
- * adapter translates it to Soniox's WebSocket API: a config message carrying
- * the API key, then raw binary audio, with transcripts returned as final /
- * non-final tokens.
+ * adapter translates it to Soniox's WebSocket API: the API key goes with the
+ * connection, then a config message and raw binary audio, with transcripts
+ * returned as final / non-final tokens.
  */
 
 const SONIOX_WS_URL = 'wss://stt-rt.soniox.com/transcribe-websocket';
@@ -35,12 +35,8 @@ interface SonioxResponse {
   error_message?: unknown;
 }
 
-export function sonioxConfigFrame(
-  apiKey: string,
-  vocabularyTerms: readonly string[] = DEFAULT_VOICE_VOCABULARY_TERMS,
-): string {
+export function sonioxConfigFrame(vocabularyTerms: readonly string[] = DEFAULT_VOICE_VOCABULARY_TERMS): string {
   return JSON.stringify({
-    api_key: apiKey,
     model: SONIOX_MODEL,
     audio_format: 'pcm_s16le',
     sample_rate: SONIOX_SAMPLE_RATE,
@@ -197,12 +193,12 @@ export function attachSonioxSpeechToText(
   client.on('close', cleanup);
   client.on('error', cleanup);
 
-  const ws = new WebSocket(upstreamUrl);
+  const ws = new WebSocket(upstreamUrl, { headers: { Authorization: `Bearer ${apiKey}` } });
   upstream = ws;
 
   ws.on('open', () => {
     if (closed) return;
-    ws.send(sonioxConfigFrame(apiKey, vocabularyTerms));
+    ws.send(sonioxConfigFrame(vocabularyTerms));
     configSent = true;
     for (const chunk of pending.splice(0)) ws.send(chunk);
     if (finalizing) requestFinalization();

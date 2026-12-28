@@ -10,6 +10,7 @@
 //
 //   node installer/install-darwin.mjs [--code-dir DIR] [--dry-run]
 //   node installer/install-darwin.mjs --activate-release --release-services-only --maintenance-approved [--dry-run]
+//   node installer/install-darwin.mjs --call-service-only [--dry-run]   # installs and loads only the call service
 //
 // Every run that reloads jobs on an installed machine first prints its plan
 // (jobs to reload, pending turns, browser occupancy) and then refuses, before
@@ -20,11 +21,11 @@
 // release jobs whose plist or pointer changes and skips provisioning.
 // --allow-active-turns is for a human-authorized interruption only.
 //
-// The web, runner, app-runner, term and web-watchdog plists launch a service's
+// The web, runner, app-runner, term, call and web-watchdog plists launch a service's
 // immutable release (DATA_DIR/releases/active/<service>, scripts/releases.mjs)
 // when it has a verified one, and otherwise the checkout build in place, with a
-// warning. --activate-release snapshots the current build and points all four
-// services at it; reloading the jobs then starts them on it. That is a
+// warning. --activate-release snapshots the current build and points every
+// installed service at it; reloading the jobs then starts them on it. That is a
 // deployment, so it requires --maintenance-approved inside an approved window.
 
 import { execFileSync } from 'node:child_process';
@@ -37,7 +38,7 @@ import { browserManagerPaths, provisionLocalBrowserManager } from './browser-man
 import { loadEnvFile, readEnvFile, upsertEnvValues, validateInstallEnv } from './env.mjs';
 import { reloadOrder, renderReloadJobPlist, waitForReloadStatus } from './launchd-reload.mjs';
 import { provisionNodeShellProfile } from './node-shell-profile.mjs';
-import { activateRelease, activeLink, activeRelease, capturePointers, plistRoots, readRelease, RELEASE_SERVICES, releaseIdFor, restorePointers, snapshotRelease, verifyRelease } from '../scripts/releases.mjs';
+import { activateRelease, activeLink, activeRelease, capturePointers, CALL_SERVICE, plistRoots, readRelease, RELEASE_SERVICES, releaseIdFor, releaseServicesIn, restorePointers, snapshotRelease, verifyRelease } from '../scripts/releases.mjs';
 import { assertFreshBackup, bindReceipt } from './backup-receipt.mjs';
 import { assertWithinWindow } from './window.mjs';
 import { assertReloadSafe, browserOccupancy, captureState, describePlan, guardedReload, releasePointerMoves, windowedGuard, restorePlistFiles, writePlistFiles, LABEL_SERVICE, pendingTurnCount, planReload } from './activation-guard.mjs';
@@ -47,6 +48,8 @@ const SERVICES = [
   { label: 'com.veneer.pro', plist: 'com.veneer.pro.plist' },
   { label: 'com.veneer.pro.app-runner', plist: 'com.veneer.pro.app-runner.plist' },
   { label: 'com.veneer.pro.term', plist: 'com.veneer.pro.term.plist' },
+  // Joins a full or release install only once --call-service-only has installed it.
+  { label: 'com.veneer.pro.call', plist: 'com.veneer.pro.call.plist', separate: true },
   { label: 'com.veneer.supermemory', plist: 'com.veneer.supermemory.plist', optional: true, secret: true },
   { label: 'com.veneer.chrome', plist: 'com.veneer.chrome.plist', needsChrome: true },
   // The browser manager is local on Veneer OS: same Mac, native Chrome, both
@@ -83,7 +86,7 @@ const flag = (name, fallback) => {
 const dryRun = args.includes('--dry-run');
 const activateReleaseFlag = args.includes('--activate-release');
 const maintenanceApproved = args.includes('--maintenance-approved');
-// Bounded reload: only the release jobs (web, runner, app-runner, term, web
+// Bounded reload: only the release jobs (web, runner, app-runner, term, call, web
 // watchdog) whose plist or release pointer changes, and no provisioning. Chrome,
 // the browser manager, cloudflared, backup, Supermemory and the boot probe stay
 // loaded and untouched.
@@ -354,6 +357,25 @@ function render(templateFile, label) {
     .replaceAll('__PATH__', execPath);
 }
 
+// Safe targeted path: writes and loads the call service's own job and nothing
+// else. No provisioning, no release activation, no other service is reloaded.
+if (args.includes('--call-service-only')) {
+  const { installCallService } = await import('./call-service.mjs');
+  const { roots, warnings } = plistRoots({ dataDir: releaseDataDir, codeDir });
+  serviceRoots = roots;
+  for (const warning of warnings) if (warning.startsWith(CALL_SERVICE)) console.warn(`[install] WARNING — ${warning}`);
+  try {
+    await installCallService({
+      render, codeDir, agentsDir, logDir, dryRun, maintenanceApproved, dataDir: releaseDataDir,
+      entryRoot: roots[CALL_SERVICE], port: Number(watchdogSetting('VP_CALL_PORT', '3104')),
+    });
+  } catch (error) {
+    console.error(`[install] ${error.message}`);
+    process.exit(1);
+  }
+  process.exit(0);
+}
+
 const problems = preflight();
 // Warnings first: they are still worth seeing on a run that is about to abort
 // for an unrelated reason, so the operator can fix everything in one pass.
@@ -400,19 +422,27 @@ if (activateReleaseFlag) {
   }
 }
 const pointerMoves = new Set();
+const callInstalled = fs.existsSync(path.join(agentsDir, 'com.veneer.pro.call.plist'));
+// What this run activates: a host without the call service, or a release from
+// before it existed, leaves that one service's pointer alone.
+const releaseServices = RELEASE_SERVICES.filter((service) => service !== CALL_SERVICE
+  || (callInstalled && (!namedRelease || releaseServicesIn(releaseDataDir, namedRelease, [service]).length)));
 {
   const { roots, warnings } = plistRoots({ dataDir: releaseDataDir, codeDir });
   serviceRoots = roots;
   if (activateReleaseFlag) {
-    for (const service of RELEASE_SERVICES) serviceRoots[service] = activeLink(releaseDataDir, service);
+    for (const service of releaseServices) serviceRoots[service] = activeLink(releaseDataDir, service);
     serviceRoots['web-watchdog'] = serviceRoots['veneer-pro'];
-    for (const label of releasePointerMoves({ dataDir: releaseDataDir, releaseId })) pointerMoves.add(label);
+    for (const label of releasePointerMoves({ dataDir: releaseDataDir, releaseId })) {
+      if (LABEL_SERVICE[label] !== CALL_SERVICE || releaseServices.includes(CALL_SERVICE)) pointerMoves.add(label);
+    }
   } else {
-    for (const warning of warnings) console.warn(`[install] WARNING — ${warning}`);
+    for (const warning of warnings) if (callInstalled || !warning.startsWith(CALL_SERVICE)) console.warn(`[install] WARNING — ${warning}`);
   }
 }
 function installable(service) {
   if (service.optional && !fs.existsSync(supermemoryBin)) return `skipped ${service.label} (supermemory-server not installed)`;
+  if (service.separate && !callInstalled) return `skipped ${service.label} (not installed; add it with --call-service-only)`;
   if (service.needsChrome && !chromeBin) return `skipped ${service.label} (no Chrome or Chromium found)`;
   if (service.needsTunnel && (!cloudflaredBin || !fs.existsSync(tunnelTokenFile))) return `skipped ${service.label} (cloudflared or its token file is missing)`;
   return null;
@@ -440,7 +470,7 @@ const serverPackage = path.join(codeDir, 'server', 'package.json');
 const occupancy = () => browserOccupancy({ browserEnvFile: browserPaths.browserEnvFile, port: Number(process.env.VENEER_BROWSER_MANAGER_PORT || 7300) });
 const pendingNow = pendingTurnCount({ dataDir: releaseDataDir, serverPackage });
 for (const service of SERVICES) if (installable(service)) console.log(`[install] ${installable(service)}`);
-for (const line of describePlan({ bounded: releaseServicesOnly, releaseId, releaseServices: RELEASE_SERVICES, plan, pending: pendingNow, occupancy: await occupancy(), allowActive: allowActiveTurns })) {
+for (const line of describePlan({ bounded: releaseServicesOnly, releaseId, releaseServices, plan, pending: pendingNow, occupancy: await occupancy(), allowActive: allowActiveTurns })) {
   (line.includes('NOT reloaded') || line.includes('--allow-active-turns') ? console.warn : console.log)(line);
 }
 
@@ -616,15 +646,15 @@ try {
   await guardedReload({
     capture: () => captureState({
       plistTargets: writeJobs().map((job) => job.target),
-      capturePointers: activateReleaseFlag ? () => capturePointers(releaseDataDir, RELEASE_SERVICES) : null,
+      capturePointers: activateReleaseFlag ? () => capturePointers(releaseDataDir, releaseServices) : null,
     }),
     finalCheck: guard,
     withinWindow: windowCheck,
     writePlists: () => writePlistFiles(writeJobs()),
     activate: () => {
       if (!activateReleaseFlag) return;
-      activateRelease({ dataDir: releaseDataDir, id: releaseId, services: RELEASE_SERVICES, maintenanceApproved, reason: 'install-darwin.mjs --activate-release' });
-      console.log(`[install] release ${releaseId} activated for ${RELEASE_SERVICES.join(', ')}; the reload starts them on it`);
+      activateRelease({ dataDir: releaseDataDir, id: releaseId, services: releaseServices, maintenanceApproved, reason: 'install-darwin.mjs --activate-release' });
+      console.log(`[install] release ${releaseId} activated for ${releaseServices.join(', ')}; the reload starts them on it`);
     },
     restorePlists: (plists) => restorePlistFiles(plists),
     restorePointers: (pointers) => restorePointers(releaseDataDir, pointers, { reason: 'install-darwin.mjs refused before reload' }),

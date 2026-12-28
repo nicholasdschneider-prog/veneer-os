@@ -18,6 +18,7 @@ interface Harness {
   client: WebSocket;
   upstreamMessages: UpstreamMessage[];
   upstreamSocket: () => WebSocket;
+  upstreamAuthorization: () => string | undefined;
   clientFrames: Array<Record<string, unknown>>;
   waitForClientFrame: (messageType: string) => Promise<Record<string, unknown>>;
   waitForUpstreamMessage: (count: number) => Promise<UpstreamMessage[]>;
@@ -59,6 +60,7 @@ async function startFakeSoniox(): Promise<{
   url: string;
   messages: UpstreamMessage[];
   socket: () => WebSocket;
+  authorization: () => string | undefined;
   waitForMessage: (count: number) => Promise<UpstreamMessage[]>;
 }> {
   const server = createServer();
@@ -66,8 +68,10 @@ async function startFakeSoniox(): Promise<{
   const messages: UpstreamMessage[] = [];
   const waiters: Array<{ count: number; resolve: (m: UpstreamMessage[]) => void }> = [];
   let current: WebSocket | null = null;
-  wss.on('connection', (ws) => {
+  let authorization: string | undefined;
+  wss.on('connection', (ws, req) => {
     current = ws;
+    authorization = req.headers.authorization;
     ws.on('message', (data, isBinary) => {
       messages.push({ isBinary, data: Buffer.from(data as Buffer) });
       for (const waiter of waiters.splice(0)) {
@@ -84,6 +88,7 @@ async function startFakeSoniox(): Promise<{
       if (!current) throw new Error('no upstream connection yet');
       return current;
     },
+    authorization: () => authorization,
     waitForMessage: (count) =>
       new Promise((resolve, reject) => {
         if (messages.length >= count) {
@@ -128,6 +133,7 @@ async function startHarness(apiKey = 'soniox-test-key'): Promise<Harness> {
     client,
     upstreamMessages: fake.messages,
     upstreamSocket: fake.socket,
+    upstreamAuthorization: fake.authorization,
     clientFrames,
     waitForClientFrame: (messageType) =>
       new Promise((resolve, reject) => {
@@ -218,9 +224,8 @@ describe('soniox transcript assembly', () => {
 });
 
 describe('soniox config frame', () => {
-  it('carries the API key, realtime model, and raw PCM format', () => {
-    expect(JSON.parse(sonioxConfigFrame('key-123'))).toEqual({
-      api_key: 'key-123',
+  it('carries the realtime model and raw PCM format, and no API key', () => {
+    expect(JSON.parse(sonioxConfigFrame())).toEqual({
       model: 'stt-rt-v5',
       audio_format: 'pcm_s16le',
       sample_rate: 16000,
@@ -261,7 +266,7 @@ describe('soniox config frame', () => {
   });
 
   it('uses the saved vocabulary hints', () => {
-    expect(JSON.parse(sonioxConfigFrame('key-123', ['Veneer Pro', 'Acme'])).context.terms).toEqual([
+    expect(JSON.parse(sonioxConfigFrame(['Veneer Pro', 'Acme'])).context.terms).toEqual([
       'Veneer Pro',
       'Acme',
     ]);
@@ -283,7 +288,9 @@ describe('soniox speech to text adapter', () => {
     h.client.send(audioChunkFrame(pcm));
     const messages = await h.waitForUpstreamMessage(2);
     expect(messages[0]!.isBinary).toBe(false);
-    expect(JSON.parse(messages[0]!.data.toString())).toMatchObject({ api_key: 'key-abc', model: 'stt-rt-v5' });
+    expect(JSON.parse(messages[0]!.data.toString())).toMatchObject({ model: 'stt-rt-v5' });
+    expect(messages[0]!.data.toString()).not.toContain('key-abc');
+    expect(h.upstreamAuthorization()).toBe('Bearer key-abc');
     expect(messages[1]!.isBinary).toBe(true);
     expect(messages[1]!.data.equals(pcm)).toBe(true);
   });

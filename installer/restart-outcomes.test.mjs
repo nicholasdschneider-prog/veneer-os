@@ -138,6 +138,22 @@ test('a healthy restart is ready, exits 0 and says which processes replaced whic
   assert.deepEqual(JSON.parse(/RESULT (\{.*\})/.exec(out)[1]), result);
 });
 
+test('the call service is refused alone while a call is live, and skipped where it is not installed', async (t) => {
+  const f = await fixture(t);
+  f.db.exec(`CREATE TABLE hud_calls(state TEXT, created_ms INTEGER); INSERT INTO hud_calls VALUES('connected', ${Date.now()})`);
+  const refused = await f.restart('--allow-active-turns', 'veneer-pro-call');
+  assert.equal(refused.code, EXIT_CODE.gated, refused.out);
+  assert.match(refused.out, /call is in progress/);
+  assert.deepEqual(f.signals(), []);
+  // A live call never holds back the services that do not carry it.
+  assert.equal((await f.restart(WEB)).code, 0);
+  f.db.exec("UPDATE hud_calls SET state='ended'");
+  const all = await f.restart(WEB, 'veneer-pro-call', RUNNER);
+  assert.equal(all.code, 0, all.out);
+  assert.equal(f.last().services['veneer-pro-call'].state, 'skipped');
+  assert.equal(f.last().services[RUNNER].state, 'ready');
+});
+
 test('gated: active turns or missing approval exit 10 and touch nothing', async (t) => {
   const f = await fixture(t);
   f.db.exec("INSERT INTO pending_turns VALUES('pending')");

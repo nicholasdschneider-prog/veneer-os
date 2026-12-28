@@ -94,7 +94,8 @@ async function main() {
 
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'veneer-pro-smoke-'));
   const chromeProfile = fs.mkdtempSync(path.join(os.tmpdir(), 'veneer-pro-smoke-chrome-'));
-  const [port, runnerPort, appRunnerPort, termPort, lanViewerPort, chromePort] = await Promise.all([
+  const [port, runnerPort, appRunnerPort, termPort, callPort, lanViewerPort, chromePort] = await Promise.all([
+    getFreePort(),
     getFreePort(),
     getFreePort(),
     getFreePort(),
@@ -124,6 +125,7 @@ async function main() {
     VP_RUNNER_PORT: String(runnerPort),
     VP_APP_RUNNER_PORT: String(appRunnerPort),
     VP_TERM_PORT: String(termPort),
+    VP_CALL_PORT: String(callPort),
     VP_LAN_VIEWER_PORT: String(lanViewerPort),
     VP_IDENTITY: 'dev',
   };
@@ -131,6 +133,7 @@ async function main() {
   // first-boot migration race, so every smoke run guards against it coming back.
   const runner = spawnService(path.join(serverDist, 'runner', 'index.js'), env);
   const term = spawnService(path.join(serverDist, 'terminalService', 'index.js'), env);
+  const call = spawnService(path.join(serverDist, 'callHud', 'service', 'index.js'), env);
   const web = spawnService(path.join(serverDist, 'index.js'), env);
 
   const rmBestEffort = (dir) => {
@@ -146,7 +149,7 @@ async function main() {
   };
 
   const cleanup = async () => {
-    await Promise.all([stopChild(web), stopChild(runner), stopChild(term)]);
+    await Promise.all([stopChild(web), stopChild(runner), stopChild(term), stopChild(call)]);
     chrome.kill('SIGKILL');
     rmBestEffort(dataDir);
     rmBestEffort(chromeProfile);
@@ -155,7 +158,8 @@ async function main() {
   try {
     await waitForHttp(`http://127.0.0.1:${port}/healthz`, BOOT_TIMEOUT_MS);
     await waitForHttp(`http://127.0.0.1:${termPort}/healthz`, BOOT_TIMEOUT_MS);
-    ok('web + runner + terminal service booted, /healthz is green');
+    await waitForHttp(`http://127.0.0.1:${callPort}/healthz`, BOOT_TIMEOUT_MS);
+    ok('web + runner + terminal + call service booted, /healthz is green');
 
     // SQLite write: round-tripped through the real HTTP API against the
     // throwaway DATA_DIR's on-disk database, not a mocked one.

@@ -33,7 +33,7 @@
 import fs from 'node:fs';
 import { inspectTunnel, inspectPublicEdge } from './tunnel-health.mjs';
 import { assertRunnerRestartSafe } from './restart-safety.mjs';
-import { activateRelease, activeEntry, activeRelease, launchdEntry, readRelease, SERVICE_LABEL, snapshotRelease, verifyRelease } from './releases.mjs';
+import { activateRelease, activeEntry, activeRelease, assertNoLiveCall, CALL_SERVICE, launchdEntry, readRelease, releaseServicesIn, SERVICE_LABEL, snapshotRelease, verifyRelease } from './releases.mjs';
 import { EXIT_CODE, overallOutcome, writeJsonAtomic } from './restart-outcome.mjs';
 import { ID_PATTERN, writeNotice } from './restart-notices.mjs';
 import { execFileSync } from 'node:child_process';
@@ -42,7 +42,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const SERVICES = ['veneer-pro', 'veneer-pro-runner', 'veneer-pro-app-runner', 'veneer-pro-term'];
+const SERVICES = ['veneer-pro', 'veneer-pro-runner', 'veneer-pro-app-runner', 'veneer-pro-term', CALL_SERVICE];
 // Supervisor-restarted services: no pid file, no drain contract, so `launchctl
 // kickstart -k` does the whole job. A host without the job loaded is fine.
 const LAUNCHD_SERVICES = { 'veneer-browser-manager': 'com.veneer.browser-manager' };
@@ -240,6 +240,7 @@ const checkoutEntries = {
   'veneer-pro-runner': path.join(appRoot, 'server', 'dist', 'runner', 'index.js'),
   'veneer-pro-app-runner': path.join(appRoot, 'server', 'dist', 'appRunner', 'index.js'),
   'veneer-pro-term': path.join(appRoot, 'server', 'dist', 'terminalService', 'index.js'),
+  [CALL_SERVICE]: path.join(appRoot, 'server', 'dist', 'callHud', 'service', 'index.js'),
 };
 // A service runs either the checkout build or its release pointer.
 const serviceEntries = Object.fromEntries(
@@ -327,6 +328,7 @@ const ports = {
   'veneer-pro-runner': Number(process.env.VP_RUNNER_PORT || valueFromEnvFile('VP_RUNNER_PORT') || 3101),
   'veneer-pro-app-runner': Number(process.env.VP_APP_RUNNER_PORT || valueFromEnvFile('VP_APP_RUNNER_PORT') || 3102),
   'veneer-pro-term': Number(process.env.VP_TERM_PORT || valueFromEnvFile('VP_TERM_PORT') || 3103),
+  [CALL_SERVICE]: Number(process.env.VP_CALL_PORT || valueFromEnvFile('VP_CALL_PORT') || 3104),
   'veneer-browser-manager': Number(
     process.env.VENEER_BROWSER_MANAGER_PORT || valueFromEnvFile('VENEER_BROWSER_MANAGER_PORT') || 7300,
   ),
@@ -387,12 +389,25 @@ async function restartLaunchdService(service) {
   return { state: 'ready' };
 }
 
+/** The shared turn gate, plus the live-call gate for the one service whose restart would cut a transcript. */
+function assertSafe(services) {
+  assertRunnerRestartSafe({ targets: services, dataDir, serverPackage, allowActive, maintenanceApproved });
+  // Not covered by --allow-active-turns: approval to interrupt chats is not approval to cut a phone transcript.
+  if (services.includes(CALL_SERVICE)) assertNoLiveCall({ dataDir, serverPackage });
+}
+
 /** Restart one service and say what is known about it now. Never throws after an effect. */
 async function restart(service) {
-  try { assertRunnerRestartSafe({ targets: [service], dataDir, serverPackage, allowActive, maintenanceApproved }); }
+  try { assertSafe([service]); }
   catch (error) { return { state: 'gated', detail: error.message }; }
   if (service in LAUNCHD_SERVICES) return restartLaunchdService(service);
   const oldPid = livePid(service);
+  if (service === CALL_SERVICE && oldPid === null && readPid(service) === null && launchdEntry(SERVICE_LABEL[service]) === null) {
+    return { state: 'skipped', detail: `${SERVICE_LABEL[service]} is not installed (installer/install-darwin.mjs --call-service-only)` };
+  }
+  if (releaseMode.has(service) && !releaseServicesIn(dataDir, release.id, [service]).length) {
+    return { state: 'skipped', detail: `release ${release.id} predates this service; left running as it was` };
+  }
   if (oldPid === null && readPid(service) === null && process.platform !== 'linux') {
     return { state: 'not_running', detail: `no pid file at ${pidFile(service)} and no live process` };
   }
@@ -536,13 +551,14 @@ if (maintenanceAction) {
     console.error('[maintenance] --stop/--start requires macOS and cannot select a release or --check');
     process.exit(2);
   }
-  try { assertRunnerRestartSafe({ targets, dataDir, serverPackage, allowActive, maintenanceApproved }); }
+  try { assertSafe(targets); }
   catch (error) { console.error(`[maintenance] blocked: ${error.message}`); process.exit(1); }
   for (const service of targets) {
     const label = SERVICE_LABEL[service] || LAUNCHD_SERVICES[service];
     if (!label) throw new Error(`No supervisor label for ${service}`);
     const target = `gui/${process.getuid()}/${label}`;
     const plist = path.join(os.homedir(), 'Library', 'LaunchAgents', `${label}.plist`);
+    if (service === CALL_SERVICE && !fs.existsSync(plist)) { console.log(`[maintenance] ${service}: not installed; skipped`); continue; }
     let loaded = true;
     try { execFileSync('/bin/launchctl', ['print', target], { stdio: 'ignore' }); }
     catch { loaded = false; }
@@ -584,7 +600,7 @@ saveRecord();
 
 // Check the entire plan before restarting even the web service. Recheck
 // each service immediately before signaling it, since new work can arrive meanwhile.
-try { assertRunnerRestartSafe({ targets, dataDir, serverPackage, allowActive, maintenanceApproved }); }
+try { assertSafe(targets); }
 catch (error) {
   console.error(`[restart] blocked: ${error.message}`);
   for (const service of targets) record.services[service] = { state: 'gated', detail: 'refused before anything was signaled' };
