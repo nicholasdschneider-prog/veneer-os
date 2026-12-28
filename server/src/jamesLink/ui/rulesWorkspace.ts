@@ -9,6 +9,8 @@ const BOTS_ONLY = 'For bots only: this route works only inside a bot turn.';
 const PHASE_3 = 'Connection and connector administration comes with Phase 3.';
 const COMMAND_MCP = 'Connections can hold secret headers and environment values, and a command-type connection runs a program on this Mac.';
 const CONNECTOR_SECRETS = 'Connector sign-ins and settings can hold credentials.';
+const CALLS = 'Phone calls are placed and controlled only by Nick, from his own signed-in screen.';
+const CALL_RECORDS = 'Call transcripts, notes and the searches made during a call are private to Nick.';
 const LIVE_BROWSER = 'Live browser control is out of scope.';
 
 const SCHEDULE = "{type: 'once', runAt: ISO time with offset} | {type: 'daily' | 'weekdays', time: 'HH:MM'} | {type: 'weekly', time: 'HH:MM', weekday: 0-6 (0 = Sunday)} | {type: 'cron', expression: string}";
@@ -134,6 +136,14 @@ export const WORKSPACE_RULES: UiRuleSet = {
     { method: 'POST', path: '/apps/', area: 'apps', summary: 'Publish a Mini App on Cloudflare, or update one with appId.', body: "{title: string, source?: string (exports handle(request, context), no imports, up to 1 MB; required for a new app), slug?: string, appId?: string, projectId?: string, conversationId?: string, runtime?: 'cloudflare'}", guard: noLocalApp },
     { method: 'DELETE', path: '/apps/:id', area: 'apps', summary: 'Take down and delete a Mini App.' },
 
+    // Calls
+    { method: 'GET', path: '/call-hud/workspaces', area: 'calls', summary: 'List the workspaces a call can be made for.' },
+    { method: 'GET', path: '/call-hud/contacts', area: 'calls', summary: "List a workspace's call contacts.", query: 'project (required)' },
+    { method: 'POST', path: '/call-hud/contacts', area: 'calls', summary: 'Add a call contact.', body: '{projectId: string, name: string, accountName?: string, phone?: string | null (10-digit US number), notes?: string}' },
+    { method: 'PATCH', path: '/call-hud/contacts/:id', area: 'calls', summary: 'Edit a call contact.', body: '{name?: string, accountName?: string, phone?: string | null, notes?: string}' },
+    { method: 'DELETE', path: '/call-hud/contacts/:id', area: 'calls', summary: 'Delete a call contact.' },
+    { method: 'GET', path: '/call-hud/pack', area: 'calls', summary: 'Read the cue cards prepared for a workspace or one of its contacts.', query: 'project (required), contact?' },
+
     // Browser
     { method: 'GET', path: '/desktop/activity', area: 'browser', summary: 'Read when a bot last used the shared desktop, and which chat it was.' },
     { method: 'GET', path: '/veneer-browser/conversations/:conversationId/login-grants', area: 'browser', summary: "List the saved logins a chat's browser may fill, by secret name only.", page: 'grants' },
@@ -164,6 +174,17 @@ export const WORKSPACE_RULES: UiRuleSet = {
   ],
 
   deny: [
+    { method: 'POST', path: '/call-hud/pack/refresh', reason: 'Preparing cards runs a paid model over the workspace, so it starts from the call screen.', instead: 'GET /ui/call-hud/pack reads the current cards' },
+    { method: 'POST', path: '/call-hud/calls', reason: CALLS },
+    { method: 'GET', path: '/call-hud/calls', reason: CALL_RECORDS },
+    { method: 'GET', path: '/call-hud/calls/active', reason: CALL_RECORDS },
+    { method: 'GET', path: '/call-hud/calls/:id', reason: CALL_RECORDS },
+    { method: 'POST', path: '/call-hud/calls/:id/connect', reason: CALLS },
+    { method: 'POST', path: '/call-hud/calls/:id/stop', reason: CALLS },
+    { method: 'POST', path: '/call-hud/calls/:id/hangup', reason: CALLS },
+    { method: 'POST', path: '/call-hud/calls/:id/purge', reason: CALL_RECORDS },
+    { method: 'POST', path: '/call-hud/search', reason: CALL_RECORDS },
+    { method: 'POST', path: '/call-hud/ask', reason: CALL_RECORDS },
     { method: 'GET', path: '/connections/', reason: `${COMMAND_MCP} ${PHASE_3}` },
     { method: 'POST', path: '/connections/', reason: `${COMMAND_MCP} ${PHASE_3}` },
     { method: 'PATCH', path: '/connections/:id', reason: `${COMMAND_MCP} ${PHASE_3}` },
