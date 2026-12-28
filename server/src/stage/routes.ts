@@ -19,7 +19,7 @@ const handle = (run: (req: Request, res: Response) => Promise<unknown>) => (req:
   });
 };
 const notFound = () => new StageRefusal(404, 'thread_not_found', 'No thread has that id.');
-export const stageService = (ctx: Pick<AppContext, 'db' | 'config'>) => createStageService({ db: ctx.db, dataDir: ctx.config.dataDir });
+export const stageService = (ctx: Pick<AppContext, 'db' | 'config'>) => createStageService({ db: ctx.db, get dataDir() { return ctx.config.dataDir; } });
 
 /** /api/stage: the screen itself. For the owner in person, like his calls: no bot and nobody else. */
 export function createStageRouter(ctx: Pick<AppContext, 'db' | 'config'>, service: StageService = stageService(ctx)): Router {
