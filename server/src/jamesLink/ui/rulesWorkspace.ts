@@ -11,6 +11,7 @@ const COMMAND_MCP = 'Connections can hold secret headers and environment values,
 const CONNECTOR_SECRETS = 'Connector sign-ins and settings can hold credentials.';
 const CALLS = 'Phone calls are placed and controlled only by Nick, from his own signed-in screen.';
 const CALL_RECORDS = 'Call transcripts, notes and the searches made during a call are private to Nick.';
+const STAGE = "The stage page is Nick's own screen; you have your own calls for it.";
 const LIVE_BROWSER = 'Live browser control is out of scope.';
 
 const SCHEDULE = "{type: 'once', runAt: ISO time with offset} | {type: 'daily' | 'weekdays', time: 'HH:MM'} | {type: 'weekly', time: 'HH:MM', weekday: 0-6 (0 = Sunday)} | {type: 'cron', expression: string}";
@@ -185,6 +186,9 @@ export const WORKSPACE_RULES: UiRuleSet = {
     { method: 'POST', path: '/call-hud/calls/:id/purge', reason: CALL_RECORDS },
     { method: 'POST', path: '/call-hud/search', reason: CALL_RECORDS },
     { method: 'POST', path: '/call-hud/ask', reason: CALL_RECORDS },
+    { method: 'GET', path: '/stage/', reason: STAGE, instead: 'GET /api/james/stage' },
+    { method: 'GET', path: '/stage/brief/:id', reason: STAGE, instead: 'GET /api/james/brief/{thread_id}' },
+    { method: 'GET', path: '/stage/asset/:threadId', reason: STAGE, instead: 'GET /api/james/brief/{thread_id} names the pictures and GET /ui/files/list shows their folder' },
     { method: 'GET', path: '/connections/', reason: `${COMMAND_MCP} ${PHASE_3}` },
     { method: 'POST', path: '/connections/', reason: `${COMMAND_MCP} ${PHASE_3}` },
     { method: 'PATCH', path: '/connections/:id', reason: `${COMMAND_MCP} ${PHASE_3}` },

@@ -9,6 +9,7 @@ import { JAMES_API_DOCS } from './docs.js';
 import { describeRule } from './ui/gateway.js';
 import { ALLOWED } from './ui/rules.js';
 import { idempotency } from './idempotency.js';
+import { stageBody } from '../stage/routes.js';
 import { APPROVED_ACTION_STATES, ApprovedActionError, approvedActionView } from './approvedActions.js';
 import type { BuildQueueRow } from '../db/db.js';
 import type { MoveBuildActor, MoveBuildResult, MoveBuildTarget } from '../buildQueue/coordinator.js';
@@ -106,16 +107,18 @@ const MoveBuildBody = z.union([
 const BuildsQuery = z.object({ project_id: z.string().trim().min(1).optional() });
 const TestBody = z.object({ thread_id: z.string().min(8), simulate_webhook_failure: z.boolean().optional() });
 
-export function createJamesRouter(db: Database.Database, link: JamesLink, getSecret: (name: string) => string | null, builds?: JamesBuildQueue, decisions?: express.Router, ui?: express.Router) {
+export function createJamesRouter(db: Database.Database, link: JamesLink, getSecret: (name: string) => string | null, builds?: JamesBuildQueue, decisions?: express.Router, ui?: express.Router, stage?: express.Router) {
   const router = express.Router();
   const auth = jamesAuth(getSecret);
   // The owner gateway has its own body sizes, idempotency rules and log.
   if (ui) router.use('/ui', auth, ui);
+  if (stage) router.post('/stage', auth, ...stageBody, (_req: Request, _res: Response, next: NextFunction) => next());
   router.use(express.json({ limit: '128kb' }));
   router.use(auth);
   router.use(idempotency(db));
 
   if (decisions) router.use('/decisions', decisions);
+  if (stage) router.use(stage);
 
   router.get('/docs', (_req, res) => { res.json({ ...JAMES_API_DOCS, ui: { ...JAMES_API_DOCS.ui, routes: [...ALLOWED.values()].map(describeRule) } }); });
 

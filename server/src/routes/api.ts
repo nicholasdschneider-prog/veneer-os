@@ -85,6 +85,7 @@ import { createMasterCalendarRouter } from '../masterCalendar/routes.js';
 import { masterCalendarFor } from '../masterCalendar/instance.js';
 import { createLiveVoiceRouter } from './liveVoice.js';
 import { createCallHudRouter } from '../callHud/routes.js';
+import { createStageRouter } from '../stage/routes.js';
 import {
   autoArchiveInactiveConversations,
   readChatAutoArchiveSettings,
@@ -981,6 +982,7 @@ export function createApiRouter(ctx: AppContext): Router {
   router.use('/master-calendar', createMasterCalendarRouter(masterCalendarFor(ctx)));
   router.use('/live-voice', createLiveVoiceRouter(ctx));
   router.use('/call-hud', createCallHudRouter(ctx));
+  router.use('/stage', createStageRouter(ctx));
   router.use('/bot-workflows', createBotWorkflowsRouter(ctx));
   router.use('/fixture-tests', createFixtureTestsRouter(ctx));
   router.use('/purchase-timing/setup', purchaseTimingSetupRoutes(ctx));

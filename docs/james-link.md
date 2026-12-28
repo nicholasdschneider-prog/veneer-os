@@ -90,6 +90,8 @@ the owner login for this path only.
 | `GET /decisions/:id/files/:version/:file` | a photo, document or ticket attachment on the card (bearer key required) |
 | `POST /decisions/:id/answer {expected_version, choice_id \| text, nick_quote, note?, scope?}` | answer as Nick; `Idempotency-Key` and Nick's exact words are required |
 | `POST /decisions/:id/discuss {expected_version, text, nick_quote?}` / `dismiss {expected_version}` | talk to the bot on the card; clear an answered card |
+| `POST /stage {thread_id?, title?, status?, open_decision?, live_activity?, images?, table?, catches?, spec_markdown?, auto_load_from_thread?}` | put a project on Nick's live stage or change it (`docs/live-stage.md`); omitted keeps, null returns to the thread's own data, empty shows nothing; body up to 512 KB; returns the stage |
+| `GET /stage` / `GET /brief/:thread_id` | what the stage shows now; one thread's brief, on the stage or not |
 | `GET /builds?project_id=` | the build queue: every queued, running or paused build with `id`, `title`, `position` (1-based within its workspace), `status`, `scope`, `project_id`, `project`, `thread_id` |
 | `POST /builds/:id/move {position: N} \| {before: id} \| {after: id}` | reorder a queued build within its workspace (build #736, 2026-10-12); a running, failed or stopped build cannot move (409 `not_movable`) and stays at the head; `before`/`after` must be in the same workspace; every move is logged with who, when, old and new position and shown in the queue history in Veneer |
 

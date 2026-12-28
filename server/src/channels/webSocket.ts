@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { AppContext } from '../context.js';
 import { findUserByEmail } from '../context.js';
 import type { ConversationRow, ConversationWakeupRow, UserRow } from '../db/db.js';
+import { onStageChange, stageTurnDone } from '../stage/events.js';
 import { canViewConversation } from '../conversations/access.js';
 import {
   presentConversationEventForUser,
@@ -25,6 +26,7 @@ import type {
  *   ← {kind:'event', conversationId, event}
  *   ← {kind:'status', conversationId, status}
  *   ← {kind:'usage_updated'}  (no conversation: "the provider meters moved")
+ *   ← {kind:'stage_updated', revision, thread_id}  (owner only: read GET /api/stage again)
  * Identity re-runs on the upgrade (Outpost lesson).
  */
 
@@ -37,6 +39,8 @@ const ClientFrameSchema = z.object({
 interface Sub {
   socket: WebSocket;
   user: UserRow;
+  /** Opened with a bot's token, which carries its person's email. */
+  agent: boolean;
   conversations: Set<string>;
   observers: Set<string>;
   loading:Map<string,ConversationEvent[]>;
@@ -62,7 +66,7 @@ export function attachWebSocket(server: Server, ctx: AppContext): void {
         socket.destroy();
         return;
       }
-      wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req, user));
+      wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req, user, Boolean(identity?.agentConversationId || identity?.spareRunId)));
     })().catch(() => socket.destroy());
   });
 
@@ -77,8 +81,8 @@ export function attachWebSocket(server: Server, ctx: AppContext): void {
     return false;
   }
 
-  wss.on('connection', (ws: WebSocket, _req: IncomingMessage, user: UserRow) => {
-    const sub: Sub = { socket: ws, user, conversations: new Set(), observers: new Set(),loading:new Map(),watermarks:new Map(),epochs:new Map(),historyTokens:new Map() };
+  wss.on('connection', (ws: WebSocket, _req: IncomingMessage, user: UserRow, agent: boolean) => {
+    const sub: Sub = { socket: ws, user, agent, conversations: new Set(), observers: new Set(),loading:new Map(),watermarks:new Map(),epochs:new Map(),historyTokens:new Map() };
     subs.add(sub);
 
     ws.on('message', (data) => {
@@ -188,6 +192,7 @@ export function attachWebSocket(server: Server, ctx: AppContext): void {
         }
         markTurnFinished(ctx.db, row, viewers);
       }
+      stageTurnDone(ctx.db, conversationId);
     }
     for (const sub of subs) {
       if (!stillAllowed(sub, conversationId)) continue;
@@ -243,6 +248,15 @@ export function attachWebSocket(server: Server, ctx: AppContext): void {
   ctx.manager.bus.on('usage', () => {
     for (const sub of subs) send(sub.socket, { kind: 'usage_updated' });
   });
+  // The live stage is Nick's alone, so the role is read again for every frame.
+  const stopStage = onStageChange((frame) => {
+    for (const sub of subs) {
+      if (sub.agent) continue;
+      const user = ctx.db.prepare('SELECT status, role FROM users WHERE id = ?').get(sub.user.id) as Pick<UserRow, 'status' | 'role'> | undefined;
+      if (user?.status === 'active' && user.role === 'owner') send(sub.socket, frame);
+    }
+  });
+  server.on('close', stopStage);
   ctx.manager.bus.on('access', (conversationId: string) => {
     const row = ctx.db.prepare('SELECT * FROM conversations WHERE id = ?').get(conversationId) as
       | ConversationRow

@@ -10,6 +10,8 @@ import { contextMirror } from '../brockRelay/routes.js';
 import { JamesLink } from './service.js';
 import { maskResponses, SecretScrubber } from './ui/scrub.js';
 import { createUiGateway } from './ui/gateway.js';
+import { createFileAccess } from './ui/fileAccess.js';
+import { createJamesStageRouter, stageService } from '../stage/routes.js';
 import { sendPendingEscalations } from '../scheduled/wakeChains.js';
 
 const TICK_MS = 60_000;
@@ -69,7 +71,8 @@ export function startJamesLink(ctx: AppContext, api: Router) {
     ownerId,
   };
   const ui = createUiGateway(ctx, () => api, { scrubber, hashKey: () => getSecret(JAMES_API_KEY_NAME) });
-  router.use(createJamesRouter(db, link, getSecret, builds, createJamesDecisionRouter(ctx, contextMirror(ctx)), ui));
+  const stage = createJamesStageRouter(stageService(ctx), createFileAccess(ctx, scrubber));
+  router.use(createJamesRouter(db, link, getSecret, builds, createJamesDecisionRouter(ctx, contextMirror(ctx)), ui, stage));
   return {
     link,
     router,
