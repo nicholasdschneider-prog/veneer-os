@@ -92,11 +92,10 @@ an approved restart.
 - How the notice behaves if its hosted file is unavailable.
 - Transcription accuracy on phone audio for product names.
 
-## Sign-offs needed
+## Sign-offs (Nick, relayed by James, 2026-12-28)
 
-1. Notice: played automatically by default, or spoken by Nick.
-2. Caller ID: Nick's cell, which may need a one-time Twilio verification code.
-3. The new public audio path described above.
-4. MP Health calls: business topics only, with no patient information, until health-information
-   agreements (BAAs) exist. The clinic compliance register lists Twilio's as open, Anthropic and
-   Veneer as having none, and does not list Soniox.
+1. Notice: Nick says it himself. No automated notice by default; it stays available per call.
+   This replaces the default under "Notice and consent". The HUD reminds him at connection.
+2. Caller ID: his cell, (574) 370-8714.
+3. The receive-only public audio path is approved.
+4. MP Health calls: business topics only, no patient information.
