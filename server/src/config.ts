@@ -86,6 +86,8 @@ const EnvSchema = z.object({
   // Browser-terminal IPC. Its own service so shells outlive a web restart: a
   // ship swaps the web process while the ptys keep running here.
   VP_TERM_PORT: z.coerce.number().int().positive().default(3103),
+  // Live Call HUD service: its own process so a web restart never drops a live transcript.
+  VP_CALL_PORT: z.coerce.number().int().positive().default(3104),
   // Desktop transport. 'vnc' pipes /ws/desktop to x11vnc (Linux only: needs
   // Xvfb + openbox + x11vnc + noVNC). 'cdp' streams the shared Chrome over the
   // DevTools protocol instead, which needs no display server and so works on
@@ -199,6 +201,7 @@ export interface Config {
   appRunnerPort: number;
   /** Loopback port the terminal service binds; web's /ws/term relay dials it. */
   termPort: number;
+  callPort: number;
   /** Desktop transport: the portable CDP screencast, or the Linux-only VNC pipe. */
   desktopMode: 'vnc' | 'cdp';
   /** Loopback DevTools port of the shared desktop Chrome. */
@@ -336,6 +339,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     runnerPort: parsed.VP_RUNNER_PORT,
     appRunnerPort: parsed.VP_APP_RUNNER_PORT,
     termPort: parsed.VP_TERM_PORT,
+    callPort: parsed.VP_CALL_PORT,
     desktopMode: parsed.VP_DESKTOP_MODE,
     desktopCdpPort: parsed.VP_DESKTOP_CDP_PORT,
     veneerBrowserUrl: parsed.VP_VENEER_BROWSER_URL.replace(/\/+$/, ''),
