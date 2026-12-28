@@ -1,7 +1,23 @@
 # Live Call HUD: scope and MVP design
 
-Scoped 2026-12-28 at James's request (thread cacb0c91). Nothing is built. James relayed Nick's
-approval of the project the same day; the open sign-offs are at the end.
+Scoped and built 2026-12-28 at James's request (thread cacb0c91, build #1441), with Nick's approval.
+The sign-offs at the end override the earlier sections where they differ.
+
+## Running it
+
+- Code: `server/src/callHud/` (`service/` is the `veneer-pro-call` process, `127.0.0.1:3104`) and
+  `web/src/screens/CallHud*.tsx`. Contract: `server/src/callHud/contract.ts`.
+- Install or reload only the call service: `node installer/install-darwin.mjs --call-service-only`.
+  A reload needs `--maintenance-approved` and is refused during a live call.
+- Public path: a tunnel rule sends `nicksworld.dev/api/callhud/media/<one segment>` to port 3104. The
+  Cloudflare Access app "Veneer Live Call Audio (receive only)" (2d80795e) bypasses that path only. It
+  serves the fixed notice text and the audio socket; everything else on it is 404.
+- Nick is always rung first. The other party is dialed only after a person is detected on his side,
+  or after he taps "I'm on, connect them".
+- Card and summary model: `anthropic/claude-sonnet-5.6` through OpenRouter; set `HUD_MODEL` in Doppler
+  to change it. Finished card batches are cached in `DATA_DIR/call-hud/batches` for 30 days.
+- MP Health shares a folder with other projects, so its cards come only from `calls/mp-health/`,
+  `hud-cards/mp-health/` and contact notes. No chats are read.
 
 ## What already exists
 
