@@ -64,3 +64,8 @@ Turn off the two remaining routines, repoint the references above, move or close
 - Workspace folder (2.8 GB) copied to /Volumes/VeneerData/Veneer/archives/chief-of-staff-20261228 and checksum-verified.
 - Workspace removal: move chat f4131f81 (with its side chats) to the Veneer project, then delete project 98774d79. Deleting first would fail, because audit records point at those chats.
 - Kept as history: past chats, decisions, to-do notes and dated memory records.
+
+# Workspace removed, Dec 28, 2026 (James turn 11)
+
+- James moved Archer's 87 chats to the Veneer project (still archived) and deleted project 98774d79.
+- workspaces/projects/chief-of-staff is now a symlink to /Volumes/VeneerData/Veneer/archives/chief-of-staff-20261228. All 15,904 files passed the checksum manifest through it. Do not remove the link or the archive: 367 ERVP evidence files cite that path.
