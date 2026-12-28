@@ -53,6 +53,10 @@ import { ProjectBrowserPanel } from './components/browser/ProjectBrowserPanel';
 const THREE_PANE_QUERY = '(min-width: 1180px)';
 const LiveVoice = lazy(() => import('./screens/LiveVoice').then(module => ({ default: module.LiveVoice })));
 
+const CallHud = lazy(() => import('./screens/CallHud').then(module => ({ default: module.CallHud })));
+const CallHudDetail = lazy(() => import('./screens/CallHudDetail').then(module => ({ default: module.CallHudDetail })));
+const CallHudLive = lazy(() => import('./screens/CallHudLive').then(module => ({ default: module.CallHudLive })));
+
 const SETTINGS_ALIASES: Record<string, { section: Exclude<SettingsSection, 'index'>; tab?: string }> = {
   accounts: { section: 'providers', tab: 'providers' },
   chat: { section: 'providers' },
@@ -347,6 +351,11 @@ export function App() {
     return null;
   }
 
+  // Calls (docs/live-call-hud-scope.md) are the owner's alone. The TV page has no navigation.
+  const callsMatch = /^#\/calls(?:\/([^/]+))?$/.exec(routePath);
+  if (callsMatch && role !== 'owner') { navigate('#/'); return null; }
+  if (callsMatch?.[1] === 'live') return <Suspense fallback={null}><CallHudLive projectId={params.get('project')} contactId={params.get('contact')} /></Suspense>;
+
   // Which primary-nav item is active. Settings, plus the admin screens reached
   // from within it (terminal included), all count as "settings"; everything
   // else is a "chats" view.
@@ -361,6 +370,8 @@ export function App() {
     : false;
   const navCurrent: NavSelection = routePath.startsWith('#/terminal') && terminalPinned
     ? 'terminal'
+    : callsMatch
+    ? 'calls'
     : routePath.startsWith('#/automations') || routePath.startsWith('#/scheduled')
     ? 'automations'
     : routePath.startsWith('#/todos')
@@ -381,25 +392,25 @@ export function App() {
               : 'chats';
 
   if (routePath === '#/autoship-candidate-setup') return (
-    <NavShell current="guide" canManage={canManage} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}><ReturnOwnerSetup key="candidate" candidate /></NavShell>
+    <NavShell current="guide" canManage={canManage} isOwner={role === 'owner'} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}><ReturnOwnerSetup key="candidate" candidate /></NavShell>
   );
 
-  if (routePath === '#/ticket-merge-setup') return <NavShell current="guide" canManage={canManage} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}><TicketMergeSetup /></NavShell>;
-  if (routePath === '#/purchase-timing-setup') return <NavShell current="guide" canManage={canManage} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}><PurchaseTimingSetup /></NavShell>;
+  if (routePath === '#/ticket-merge-setup') return <NavShell current="guide" canManage={canManage} isOwner={role === 'owner'} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}><TicketMergeSetup /></NavShell>;
+  if (routePath === '#/purchase-timing-setup') return <NavShell current="guide" canManage={canManage} isOwner={role === 'owner'} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}><PurchaseTimingSetup /></NavShell>;
   if (routePath === '#/return-service-setup') return (
-    <NavShell current="guide" canManage={canManage} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
+    <NavShell current="guide" canManage={canManage} isOwner={role === 'owner'} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
       <ReturnOwnerSetup key="return" />
     </NavShell>
   );
 
   if (routePath === '#/bot-guide') return (
-    <NavShell current="guide" canManage={canManage} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
+    <NavShell current="guide" canManage={canManage} isOwner={role === 'owner'} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
       <BotGuide hash={hash} onNavigate={navigate} />
     </NavShell>
   );
 
   if (routePath.startsWith('#/messages/')) return (
-    <NavShell current="bots" canManage={canManage} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
+    <NavShell current="bots" canManage={canManage} isOwner={role === 'owner'} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
       <TeamMessages roomId={routePath.split('/')[2]} fromBots={true} onNavigate={navigate} />
     </NavShell>
   );
@@ -407,14 +418,14 @@ export function App() {
   if (routePath === '#/huddles' || routePath.startsWith('#/huddles/')) {
     const huddleId = routePath.split('/')[2];
     return (
-      <NavShell current="bots" canManage={canManage} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
+      <NavShell current="bots" canManage={canManage} isOwner={role === 'owner'} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
         <Huddles huddleId={huddleId ? decodeURIComponent(huddleId) : undefined} onNavigate={navigate} />
       </NavShell>
     );
   }
 
   if (routePath === '#/messages' || (routePath === '#/bots' && !params.has('view') && !params.has('register'))) return (
-    <NavShell current="bots" canManage={canManage} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
+    <NavShell current="bots" canManage={canManage} isOwner={role === 'owner'} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
       <SplitView storageKey="split:chats" sidebar={<BotConversationRail restricted={focused} onNavigate={navigate} />}><SplitPlaceholder title="Choose a conversation" hint="Your people, bots, and groups are on the left." /></SplitView>
     </NavShell>
   );
@@ -424,7 +435,7 @@ export function App() {
     // #/bots/tickets/<botId>[/<ticketId>]: a bot's customer tickets owned inside Veneer (Miles pilot).
     if (botsSegments[2] === 'tickets' && botsSegments[3]) {
       return (
-        <NavShell current="bots" canManage={canManage} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
+        <NavShell current="bots" canManage={canManage} isOwner={role === 'owner'} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
           <BotTickets botId={decodeURIComponent(botsSegments[3])} ticketId={botsSegments[4] ? decodeURIComponent(botsSegments[4]) : undefined} onNavigate={navigate} />
         </NavShell>
       );
@@ -434,7 +445,7 @@ export function App() {
       if (!canManage) { navigate('#/bots'); return null; }
       const talkDecision = params.get('decision');
       return (
-        <NavShell current="bots" canManage={canManage} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
+        <NavShell current="bots" canManage={canManage} isOwner={role === 'owner'} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
           <Suspense fallback={<p role="status" className="p-6">Opening voice…</p>}>
             <LiveVoice
               botConversationId={decodeURIComponent(botsSegments[3])}
@@ -447,7 +458,7 @@ export function App() {
       );
     }
     return (
-      <NavShell current="bots" canManage={canManage} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
+      <NavShell current="bots" canManage={canManage} isOwner={role === 'owner'} focused={focused} signedInEmail={signedInEmail} onNavigate={navigate} navigation={navigation}>
         <Bots registrationRequested={params.get('register') === '1'} decisionId={botsSegments[2]} canCall={true} restricted={focused} onNavigate={navigate} />
       </NavShell>
     );
@@ -464,6 +475,7 @@ export function App() {
         <NavShell
           current={navCurrent}
           canManage={canManage}
+          isOwner={role === 'owner'}
           focused={focused}
           signedInEmail={signedInEmail}
           onNavigate={navigate}
@@ -483,7 +495,13 @@ export function App() {
   }
 
   let screen: ReactNode | null = null;
-  if (hash.startsWith('#/voice')) {
+  if (callsMatch) {
+    screen = (
+      <Suspense fallback={<p role="status" className="p-6">Opening calls</p>}>
+        {callsMatch[1] ? <CallHudDetail callId={decodeURIComponent(callsMatch[1])} onNavigate={navigate} /> : <CallHud onNavigate={navigate} />}
+      </Suspense>
+    );
+  } else if (hash.startsWith('#/voice')) {
     if (!canManage) { navigate('#/'); return null; }
     screen = <Suspense fallback={<p role="status" className="p-6">Opening voice…</p>}><LiveVoice onBack={() => navigate('#/bots')} onNavigate={navigate} /></Suspense>;
   } else if (hash.startsWith('#/tools')) {
@@ -549,6 +567,7 @@ export function App() {
         <NavShell
           current={navCurrent}
           canManage={canManage}
+          isOwner={role === 'owner'}
           focused={focused}
           signedInEmail={signedInEmail}
           onNavigate={navigate}
@@ -695,6 +714,7 @@ export function App() {
       <NavShell
         current={chatBackHash === '#/bots' ? 'bots' : navCurrent}
         canManage={canManage}
+        isOwner={role === 'owner'}
         focused={focused}
         signedInEmail={signedInEmail}
         onNavigate={navigate}
