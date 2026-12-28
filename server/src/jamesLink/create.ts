@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { assertChatFitsFolder } from '../conversations/folders.js';
 import { ensureConversationInstructionSnapshot } from '../instructions/context.js';
 
 /**
@@ -23,7 +24,7 @@ export class UnknownProjectError extends Error {}
 
 export function createJamesConversation(
   db: Database.Database,
-  input: { projectId: string | null; title: string },
+  input: { projectId: string | null; folderId?: string | null; title: string },
 ): string {
   const owner = db.prepare("SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").get() as { id: number } | undefined;
   if (!owner) throw new Error('No owner account.');
@@ -37,6 +38,7 @@ export function createJamesConversation(
     if (!project) throw new UnknownProjectError('Unknown project');
     projectDefault = project.default_agent;
   }
+  if (input.folderId) assertChatFitsFolder(db, { channel: 'web' }, input.projectId, input.folderId);
   let prefs: Prefs = {};
   try {
     const row = db.prepare("SELECT value_json FROM settings WHERE key = 'model_prefs'").get() as { value_json: string } | undefined;
@@ -59,9 +61,9 @@ export function createJamesConversation(
   db.transaction(() => {
     db.prepare(
       `INSERT INTO conversations
-         (id, assistant_id, user_id, visibility, project_id, title, title_auto, provider, model, effort, native_session_id, channel, last_user_activity_at)
-       VALUES (?, ?, ?, 'team', ?, ?, 0, ?, ?, ?, ?, 'web', datetime('now'))`,
-    ).run(id, assistant.id, owner.id, input.projectId, input.title.slice(0, 200), provider, model, effort, crypto.randomUUID());
+         (id, assistant_id, user_id, visibility, project_id, folder_id, title, title_auto, provider, model, effort, native_session_id, channel, last_user_activity_at)
+       VALUES (?, ?, ?, 'team', ?, ?, ?, 0, ?, ?, ?, ?, 'web', datetime('now'))`,
+    ).run(id, assistant.id, owner.id, input.projectId, input.folderId ?? null, input.title.slice(0, 200), provider, model, effort, crypto.randomUUID());
     ensureConversationInstructionSnapshot(db, id);
   })();
   return id;

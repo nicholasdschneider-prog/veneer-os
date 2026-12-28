@@ -363,6 +363,8 @@ export const api = {
       pinned?: boolean;
       /** Move the chat to another project; null unfiles it. */
       projectId?: string | null;
+      /** File the chat in a sidebar folder of its project; null takes it out. */
+      folderId?: string | null;
     },
     // keepalive lets the write complete during a page unload (used to flush a
     // deferred archive when the tab is refreshed/closed mid grace-period).

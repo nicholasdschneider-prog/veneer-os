@@ -224,8 +224,10 @@ export interface ConversationRow {
   /** Team chats are visible to every active user; private chats only to their creator. */
   visibility: 'team' | 'private';
   business_team_id?: string | null;
-  /** Project (folder) this chat runs in; null = the shared assistant workspace. Fixed at creation. */
+  /** Project (folder) this chat runs in; null = the shared assistant workspace. */
   project_id: string | null;
+  /** Sidebar folder inside the project (project_folders); organizes the list only. */
+  folder_id?: string | null;
   title: string | null;
   /** 1 while the title is still Claude's/Codex's auto-generated one; 0 once the user renames it. */
   title_auto: number;

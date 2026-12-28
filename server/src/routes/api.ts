@@ -19,6 +19,7 @@ import { createFixtureTestsRouter } from '../fixtureTests/routes.js';
 import { employeeApiBoundary, isEmployee } from '../bots/employeeAccess.js';
 import { businessScopeSql, sameBusiness, businessAgentSql } from '../conversations/access.js';
 import { moveConversationToProject } from '../conversations/moveToProject.js';
+import { assertChatFitsFolder, FolderError, listProjectFolders, setConversationFolder } from '../conversations/folders.js';
 import { createCommunicationRouter } from '../bots/communicationRoutes.js';
 import { createBotsRouter } from '../bots/routes.js';
 import { createCsTicketsRouter } from '../csTickets/routes.js';
@@ -326,6 +327,9 @@ const PatchConversationSchema = z.object({
   // fixed instruction snapshot is re-frozen against the new project on the
   // next turn, so history is kept while future turns use the new project.
   projectId: z.string().trim().min(1).max(100).nullable().optional(),
+  // File the chat in a sidebar folder of its project; null takes it out. Only
+  // the list grouping changes, so it is safe while a reply is running.
+  folderId: z.string().trim().min(1).max(100).nullable().optional(),
 });
 // Drag-reorder of the pinned chats: the full pinned list in its new order.
 const ReorderPinsSchema = z.object({ ids: z.array(z.string().min(1)).min(1).max(500) });
@@ -733,6 +737,7 @@ export async function conversationView(
     assistantSlug: assistant?.slug ?? 'assistant',
     assistantName: assistant?.name ?? 'Assistant',
     projectId: row.project_id ?? null,
+    folderId: row.folder_id ?? null,
     originConversationId: row.origin_conversation_id ?? null,
     sideChatOf: row.side_chat_of ?? null,
     archived: Boolean(row.archived),
@@ -1562,6 +1567,8 @@ export function createApiRouter(ctx: AppContext): Router {
       appearance: readProjectAppearance(row.appearance_json),
       rootDir: row.root_dir ?? null,
       folder,
+      // Sidebar folders for chats; unrelated to `folder`, the workspace directory.
+      folders: listProjectFolders(db, row.id),
       defaultAgent,
       sortOrder: row.sort_order,
       createdAt: row.created_at,
@@ -2929,15 +2936,16 @@ export function createApiRouter(ctx: AppContext): Router {
     db.transaction(() => {
       db.prepare(
         `INSERT INTO conversations
-           (id, assistant_id, user_id, visibility, project_id, title, title_auto,
+           (id, assistant_id, user_id, visibility, project_id, folder_id, title, title_auto,
             provider, model, effort, approval_mode, native_session_id, channel, last_user_activity_at)
-         VALUES (?, ?, ?, ?, ?, NULL, 1, ?, ?, ?, ?, ?, 'web', datetime('now'))`,
+         VALUES (?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?, ?, ?, 'web', datetime('now'))`,
       ).run(
         id,
         source.assistant_id,
         req.user!.id,
         source.visibility,
         source.project_id,
+        source.folder_id ?? null,
         source.provider,
         source.model,
         source.effort,
@@ -3872,6 +3880,16 @@ export function createApiRouter(ctx: AppContext): Router {
         return;
       }
     }
+    const targetFolderId = body.data.folderId;
+    if (targetFolderId) {
+      try {
+        assertChatFitsFolder(db, row, targetProjectId === undefined ? row.project_id : targetProjectId, targetFolderId);
+      } catch (err) {
+        if (!(err instanceof FolderError)) throw err;
+        res.status(err.status).json({ ok: false, error: err.message });
+        return;
+      }
+    }
     void (async () => {
       if (movingProject) {
         const status = await manager.statusOf(row.id);
@@ -3959,6 +3977,7 @@ export function createApiRouter(ctx: AppContext): Router {
         await (manager.veneerBrowserConversationStop?.(req.user!.id, row.id) ?? Promise.resolve(null)).catch(() => null);
       }
       if (movingProject) moveConversationToProject(db, row.id, targetProjectId ?? null);
+      if (targetFolderId !== undefined) setConversationFolder(db, row.id, targetFolderId);
       const fresh = db.prepare('SELECT * FROM conversations WHERE id = ?').get(row.id) as ConversationRow;
       const conversation = await conversationView(ctx, fresh, req.user!);
       res.json({ ok: true, conversation });

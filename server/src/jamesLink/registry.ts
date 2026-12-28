@@ -39,6 +39,8 @@ export interface ThreadRow {
   project_id: string | null;
   project_name: string | null;
   project_slug: string | null;
+  folder_id: string | null;
+  folder_name: string | null;
 }
 
 export const iso = (ms = Date.now()) => new Date(ms).toISOString();
@@ -88,9 +90,11 @@ export function excerpt(text: string, max = EXCERPT_MAX): string {
 
 const THREAD_SELECT = `
   SELECT t.*, c.title AS title, c.archived AS conversation_archived,
-         c.project_id AS project_id, p.name AS project_name, p.slug AS project_slug
+         c.project_id AS project_id, p.name AS project_name, p.slug AS project_slug,
+         c.folder_id AS folder_id, f.name AS folder_name
     FROM james_threads t JOIN conversations c ON c.id = t.conversation_id
-    LEFT JOIN projects p ON p.id = c.project_id`;
+    LEFT JOIN projects p ON p.id = c.project_id
+    LEFT JOIN project_folders f ON f.id = c.folder_id`;
 
 export function getThread(db: Database.Database, conversationId: string): ThreadRow | undefined {
   return db.prepare(`${THREAD_SELECT} WHERE t.conversation_id = ?`).get(conversationId) as ThreadRow | undefined;

@@ -5,6 +5,7 @@ import { surfacedNotice, surfaceToHuman } from '../coordination/botLane.js';
 import type { Mailer } from './mail.js';
 import { createJamesConversation, UnknownProjectError } from './create.js';
 import { moveConversationToProject } from '../conversations/moveToProject.js';
+import { FolderError, setConversationFolder } from '../conversations/folders.js';
 import { pruneIdempotency } from './idempotency.js';
 import { classifyCheckTurn, openDecisions, threadContext, type CheckInfo, type CheckTurn } from './checks.js';
 import { ApprovedActions, type ApprovedActionInput } from './approvedActions.js';
@@ -156,6 +157,8 @@ export class JamesLink {
       last_activity: t.last_activity,
       project_id: t.project_id ?? null,
       project: t.project_id ? { id: t.project_id, name: t.project_name, slug: t.project_slug } : null,
+      folder_id: t.folder_id ?? null,
+      folder: t.folder_id ? { id: t.folder_id, name: t.folder_name } : null,
       url: this.threadUrl(t.conversation_id),
     };
   }
@@ -342,12 +345,13 @@ export class JamesLink {
   }
 
   /** Start a new thread under James's name; he follows it for pushes. */
-  async createThread(input: { projectId: string; title: string; text: string }) {
+  async createThread(input: { projectId: string; folderId?: string | null; title: string; text: string }) {
     let id: string;
     try {
-      id = createJamesConversation(this.db, { projectId: input.projectId, title: input.title });
+      id = createJamesConversation(this.db, { projectId: input.projectId, folderId: input.folderId, title: input.title });
     } catch (err) {
       if (err instanceof UnknownProjectError) return { ok: false as const, status: 400, error: 'unknown_project' };
+      if (err instanceof FolderError) return { ok: false as const, status: err.status, error: err.code, detail: err.message };
       throw err;
     }
     ensureThread(this.db, id, `From James: ${input.text}`);
@@ -402,6 +406,21 @@ export class JamesLink {
     await (this.deps.stopBrowser?.(id) ?? Promise.resolve()).catch(() => null);
     moveConversationToProject(this.db, id, projectId);
     return { ok: true as const, changed: true, previous_project_id: thread.project_id ?? null, thread: this.summary(getThread(this.db, id)!) };
+  }
+
+  /** File a thread in a sidebar folder of its project (null takes it out). Safe mid-reply: only the list grouping changes. */
+  moveToFolder(idOrPrefix: string, folderId: string | null) {
+    const id = resolveThreadId(this.db, idOrPrefix);
+    const thread = id ? getThread(this.db, id) : undefined;
+    if (!id || !thread) return { ok: false as const, status: 404, error: 'thread_not_found' };
+    const previous = thread.folder_id ?? null;
+    try {
+      if (previous !== folderId) setConversationFolder(this.db, id, folderId);
+    } catch (err) {
+      if (err instanceof FolderError) return { ok: false as const, status: err.status, error: err.code, detail: err.message };
+      throw err;
+    }
+    return { ok: true as const, changed: previous !== folderId, previous_folder_id: previous, thread: this.summary(getThread(this.db, id)!) };
   }
 
   async changeStatus(idOrPrefix: string, action: 'close' | 'archive' | 'reopen', expectedTurn?: number) {

@@ -399,8 +399,10 @@ export interface Conversation {
   channel: string;
   assistantSlug: string;
   assistantName: string;
-  /** Project (folder) this chat belongs to; null = unfiled. Fixed at creation. */
+  /** Project (folder) this chat belongs to; null = unfiled. */
   projectId: string | null;
+  /** Sidebar folder inside the project; null or absent = not in a folder. */
+  folderId?: string | null;
   /** Chat whose agent spawned this one (handoff etc.); null = human-created. */
   originConversationId: string | null;
   /** Parent chat when this conversation is a side chat opened beside it. */
@@ -532,7 +534,16 @@ export interface ProjectAppearance {
   notes: string;
 }
 
+/** A sidebar folder that groups a project's chats; not a directory. */
+export interface ProjectFolder {
+  id: string;
+  name: string;
+  sortOrder: number;
+}
+
 export interface Project {
+  /** Sidebar folders, in display order. */
+  folders: ProjectFolder[];
   id: string;
   slug: string;
   name: string;

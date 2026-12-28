@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { FolderInput, LoaderCircle } from 'lucide-react';
+import { Folder, FolderInput, LoaderCircle } from 'lucide-react';
 import { api } from '../../lib/api';
 import type { Conversation, Project } from '../../lib/types';
 import { Button } from '../ui/button';
@@ -14,14 +14,15 @@ export function MoveChatMenuItem({ disabled, onSelect }: { disabled?: boolean; o
       onSelect={onSelect}
     >
       <FolderInput className="size-4" />
-      Move to project…
+      Move…
     </DropdownMenuItem>
   );
 }
 
 /**
- * Picks a destination project for a chat. History stays with the chat; the
- * next turn runs in the new project's folder with its instructions.
+ * Picks a sidebar folder in the chat's project, or another project. A folder
+ * only groups the list. In a new project the next turn runs in that project's
+ * workspace with its instructions. History stays with the chat either way.
  */
 export function MoveChatDialog({
   conversation,
@@ -30,7 +31,7 @@ export function MoveChatDialog({
   onToast,
 }: {
   /** The chat being moved; null closes the dialog. */
-  conversation: Pick<Conversation, 'id' | 'title' | 'projectId'> | null;
+  conversation: Pick<Conversation, 'id' | 'title' | 'projectId' | 'folderId'> | null;
   onOpenChange: (open: boolean) => void;
   onMoved: (conversation: Conversation) => void;
   onToast?: (message: string) => void;
@@ -56,11 +57,11 @@ export function MoveChatDialog({
     };
   }, [open]);
 
-  const move = async (projectId: string | null, label: string) => {
+  const move = async (patch: { projectId: string | null } | { folderId: string | null }, label: string) => {
     if (!conversation || busy) return;
     setBusy(true);
     try {
-      const { conversation: moved } = await api.updateConversation(conversation.id, { projectId });
+      const { conversation: moved } = await api.updateConversation(conversation.id, patch);
       onToast?.(`Moved “${conversation.title?.trim() || 'Untitled chat'}” to ${label}`);
       onMoved(moved);
       onOpenChange(false);
@@ -71,16 +72,18 @@ export function MoveChatDialog({
     }
   };
 
+  const current = (projects ?? []).find((p) => p.id === conversation?.projectId);
+  const folders = (current?.folders ?? []).filter((folder) => folder.id !== conversation?.folderId);
   const choices = (projects ?? []).filter((p) => p.id !== conversation?.projectId);
 
   return (
     <Dialog open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Move to project</DialogTitle>
+          <DialogTitle>Move chat</DialogTitle>
           <DialogDescription>
-            The chat keeps its history. Its next reply runs in the new project&apos;s folder with that
-            project&apos;s instructions.
+            The chat keeps its history. A folder only organizes the list. In another project, its next reply
+            uses that project&apos;s files and instructions.
           </DialogDescription>
         </DialogHeader>
         {projects === null ? (
@@ -88,14 +91,42 @@ export function MoveChatDialog({
             <LoaderCircle className="size-5 animate-spin" />
           </div>
         ) : (
-          <div className="flex flex-col gap-2" role="list">
+          <div className="flex max-h-[60vh] flex-col gap-2 overflow-y-auto">
+            {current && (folders.length || conversation?.folderId) ? (
+              <>
+                <p className="text-xs font-medium text-muted-foreground">Folders in {current.name}</p>
+                {folders.map((folder) => (
+                  <Button
+                    key={folder.id}
+                    variant="outline"
+                    className="h-11 w-full shrink-0 justify-start rounded-xl"
+                    disabled={busy}
+                    onPointerUp={() => void move({ folderId: folder.id }, folder.name)}
+                  >
+                    <Folder className="size-4 text-muted-foreground" />
+                    <span className="truncate">{folder.name}</span>
+                  </Button>
+                ))}
+                {conversation?.folderId ? (
+                  <Button
+                    variant="ghost"
+                    className="h-11 w-full shrink-0 justify-start rounded-xl text-muted-foreground"
+                    disabled={busy}
+                    onPointerUp={() => void move({ folderId: null }, current.name)}
+                  >
+                    No folder
+                  </Button>
+                ) : null}
+                <p className="pt-2 text-xs font-medium text-muted-foreground">Other projects</p>
+              </>
+            ) : null}
             {choices.map((p) => (
               <Button
                 key={p.id}
                 variant="outline"
-                className="h-11 w-full justify-start rounded-xl"
+                className="h-11 w-full shrink-0 justify-start rounded-xl"
                 disabled={busy}
-                onPointerUp={() => void move(p.id, p.name)}
+                onPointerUp={() => void move({ projectId: p.id }, p.name)}
               >
                 {p.name}
               </Button>
@@ -103,9 +134,9 @@ export function MoveChatDialog({
             {conversation?.projectId ? (
               <Button
                 variant="ghost"
-                className="h-11 w-full justify-start rounded-xl text-muted-foreground"
+                className="h-11 w-full shrink-0 justify-start rounded-xl text-muted-foreground"
                 disabled={busy}
-                onPointerUp={() => void move(null, 'Chats')}
+                onPointerUp={() => void move({ projectId: null }, 'Chats')}
               >
                 No project
               </Button>

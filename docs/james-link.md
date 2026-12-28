@@ -78,9 +78,12 @@ the owner login for this path only.
 | `POST /test-push {thread_id, simulate_webhook_failure?}` | immediate test push |
 | `GET /inbox?since=&kinds=&limit=&pushed=0\|1` / `POST /inbox/ack {through}` | pull what the push gate kept back (build #1350) |
 | `GET /docs` | machine-readable description of every endpoint (`server/src/jamesLink/docs.ts`) |
-| `GET /projects` | Workspace projects with default agent, open thread count and last activity |
-| `POST /threads {project_id, title, text}` | new chat under James's name (project default agent, site model defaults); text is turn 1; James follows it; 201. `project_id` is required since build #1008 (400 `project_id_required`) |
-| `POST /threads/:id/project {project_id}` | move a thread and its side chats into a project, same as the web chat menu (snapshot cleared, files follow, browser stopped); 409 `thread_working` mid-reply; `changed: false` when already there |
+| `GET /projects` | Workspace projects with default agent, open thread count, last activity and sidebar `folders [{folder_id, name, open_threads}]` |
+| `POST /projects/:id/folders {name}` | create a sidebar folder; an existing name returns that folder with `created: false` (build #1452) |
+| `PATCH` / `DELETE /projects/:id/folders/:folder_id` | rename `{name}`, or delete: its threads stay in the project, unfiled |
+| `POST /threads {project_id, folder_id?, title, text}` | new chat under James's name (project default agent, site model defaults); text is turn 1; James follows it; 201. `project_id` is required since build #1008 (400 `project_id_required`) |
+| `POST /threads/:id/project {project_id}` | move a thread and its side chats into a project, same as the web chat menu (snapshot cleared, files follow, browser stopped); 409 `thread_working` mid-reply; `changed: false` when already there; the sidebar folder is cleared |
+| `POST /threads/:id/folder {folder_id \| null}` | move a thread between sidebar folders of its project, or out of one; allowed mid-reply |
 | `GET /bots` | active registered bots with their standing chat as a thread |
 | `POST /bots/{bot}/message {text, expected_turn?}` | message a bot by name or chat id in its standing chat |
 | `GET /decisions?state=&bot=&assignee=&limit=&offset=` / `GET /decisions/:id` | decision cards from every bot (default: open cards for Nick), and one card with evidence, files and discussion |
@@ -89,6 +92,9 @@ the owner login for this path only.
 | `POST /decisions/:id/discuss {expected_version, text, nick_quote?}` / `dismiss {expected_version}` | talk to the bot on the card; clear an answered card |
 | `GET /builds?project_id=` | the build queue: every queued, running or paused build with `id`, `title`, `position` (1-based within its workspace), `status`, `scope`, `project_id`, `project`, `thread_id` |
 | `POST /builds/:id/move {position: N} \| {before: id} \| {after: id}` | reorder a queued build within its workspace (build #736, 2026-10-12); a running, failed or stopped build cannot move (409 `not_movable`) and stays at the head; `before`/`after` must be in the same workspace; every move is logged with who, when, old and new position and shown in the queue history in Veneer |
+
+Sidebar folders (`project_folders`, `conversations.folder_id`, migration 0214) only group chats in the list. They are
+not workspace directories: a folder move never changes the project, files, instructions or tools.
 
 Since build #722 every POST accepts an `Idempotency-Key` header (`james_idempotency`, kept 30 days). A replay with the
 same key and body returns the stored response with `Idempotent-Replay: true` and posts nothing; the same key with a

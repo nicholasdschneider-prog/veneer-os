@@ -103,11 +103,11 @@ describe('ConversationList pins', () => {
     expect(separator).toBeLessThan(deleteChat);
   });
 
-  it('offers Move to project only when a handler is given and the chat is idle', () => {
-    expect(renderRowMenu(baseConversation)).not.toContain('Move to project…');
+  it('offers Move only when a handler is given and the chat is idle', () => {
+    expect(renderRowMenu(baseConversation)).not.toContain('Move…');
     const idle = renderRowMenu(baseConversation, false, vi.fn());
     const working = renderRowMenu({ ...baseConversation, status: 'working' }, false, vi.fn());
-    const move = idle.indexOf('Move to project…');
+    const move = idle.indexOf('Move…');
     expect(move).toBeGreaterThan(idle.indexOf('Compact context'));
     expect(move).toBeLessThan(idle.indexOf('Archive chat'));
     expect(working).toMatch(/data-disabled=""[^>]*>[^<]*<svg[^>]*lucide-folder-input/);

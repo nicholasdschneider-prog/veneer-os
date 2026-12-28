@@ -80,7 +80,7 @@ export const CORE_RULES: UiRuleSet = {
     { method: 'GET', path: '/coordination/:id', area: 'chats', summary: `One bot-to-bot thread: the last ${LANE_MESSAGES} messages of each side, without tool activity. Expensive: it reads both full histories, so never poll it.`, transform: laneMessages },
 
     // Chats: control
-    { method: 'PATCH', path: '/conversations/:id', area: 'chats', summary: 'Rename, archive or restore, pin, move, or change the model or thinking level of a chat. Archiving stops a running reply; approval_mode is refused.', body: '{title?: string (300), archived?: boolean, visibility?: "team"|"private", model?: string, effort?: string|null, pinned?: boolean, projectId?: string|null}', guard: noApprovalChange },
+    { method: 'PATCH', path: '/conversations/:id', area: 'chats', summary: 'Rename, archive or restore, pin, move, or change the model or thinking level of a chat. Archiving stops a running reply; approval_mode is refused.', body: '{title?: string (300), archived?: boolean, visibility?: "team"|"private", model?: string, effort?: string|null, pinned?: boolean, projectId?: string|null, folderId?: string|null (a folder of the chat\'s project)}', guard: noApprovalChange },
     { method: 'DELETE', path: '/conversations/:id', area: 'chats', summary: 'Permanently delete a chat and stop its running reply; archiving is the reversible choice.' },
     { method: 'PUT', path: '/conversations/pins', area: 'chats', summary: 'Set the order of the pinned chats.', body: '{ids: string[] (1-500, every pinned chat in order)}' },
     { method: 'POST', path: '/conversations/:id/unread', area: 'chats', summary: 'Mark a chat as unread for Nick.' },

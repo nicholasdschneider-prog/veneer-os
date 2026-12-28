@@ -404,6 +404,39 @@ describe('API v2: docs, projects, new threads, bots, idempotency', () => {
     expect(one.thread).toMatchObject({ project_id: P, project: { name: 'ERVP', slug: 'ervp' } });
   });
 
+  it('creates, lists, renames and deletes sidebar folders, and moves threads between them', async () => {
+    const send = async (method: string, p: string, body?: unknown) => {
+      const res = await api(`/api/james${p}`, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+      return { status: res.status, body: await res.json() };
+    };
+    const made = await send('POST', `/projects/${P}/folders`, { name: ' Impression_Vibe ' });
+    expect(made).toMatchObject({ status: 201, body: { created: true, folder: { name: 'Impression_Vibe' } } });
+    const folder = made.body.folder.folder_id as string;
+    expect(await send('POST', `/projects/${P}/folders`, { name: 'impression_vibe' })).toMatchObject({ status: 200, body: { created: false, folder: { folder_id: folder } } });
+    expect((await send('POST', '/projects/nope/folders', { name: 'X' })).status).toBe(404);
+    expect((await send('POST', `/projects/${P}/folders`, { name: ' ' })).status).toBe(400);
+    const second = (await send('POST', `/projects/${P}/folders`, { name: 'Salem' })).body.folder.folder_id as string;
+    expect(await send('PATCH', `/projects/${P}/folders/${second}`, { name: 'IMPRESSION_VIBE' })).toMatchObject({ status: 409, body: { error: 'folder_name_taken' } });
+    expect(await send('PATCH', `/projects/${P}/folders/${second}`, { name: 'Salem_Wildwood' })).toMatchObject({ status: 200, body: { folder: { name: 'Salem_Wildwood' } } });
+
+    expect(await send('POST', '/threads', { project_id: P, folder_id: 'nope', title: 't', text: 'x' })).toMatchObject({ status: 400, body: { error: 'folder_not_in_project' } });
+    const started = await send('POST', '/threads', { project_id: P, folder_id: folder, title: 'Doug Acker', text: 'Start' });
+    expect(started).toMatchObject({ status: 201, body: { thread: { project_id: P, folder_id: folder, folder: { name: 'Impression_Vibe' } } } });
+    const id = started.body.thread_id as string;
+    expect(await send('POST', `/threads/${id}/folder`, { folder_id: second })).toMatchObject({ status: 200, body: { changed: true, previous_folder_id: folder, thread: { project_id: P, folder_id: second } } });
+    expect((await send('POST', `/threads/${id}/folder`, { folder_id: second })).body.changed).toBe(false);
+    expect((await send('POST', `/threads/${id}/folder`, {})).status).toBe(400);
+    expect(await send('POST', `/threads/${B}/folder`, { folder_id: second })).toMatchObject({ status: 400, body: { error: 'folder_not_in_project' } });
+    const project = (await send('GET', '/projects')).body.projects.find((p: { project_id: string }) => p.project_id === P);
+    expect(project.folders).toEqual([
+      { folder_id: folder, name: 'Impression_Vibe', open_threads: 0 },
+      { folder_id: second, name: 'Salem_Wildwood', open_threads: 1 },
+    ]);
+    expect((await send('DELETE', `/projects/${P}/folders/${second}`)).body).toEqual({ ok: true, unfiled_threads: 1 });
+    expect((await send('DELETE', `/projects/${P}/folders/${second}`)).status).toBe(404);
+    expect((await send('GET', `/threads/${id}`)).body.thread).toMatchObject({ project_id: P, folder_id: null, folder: null });
+  });
+
   it('moves an unfiled thread into a project, idempotently, and lists its project', async () => {
     const listed = await (await api('/api/james/threads?status=open,waiting_on_james,waiting_on_veneer,done,archived&limit=500')).json();
     expect(listed.threads.find((t: { thread_id: string }) => t.thread_id === B)).toMatchObject({ project_id: null, project: null });

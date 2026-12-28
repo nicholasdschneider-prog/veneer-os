@@ -912,7 +912,12 @@ export function ConversationList({
       <MoveChatDialog
         conversation={moveFor}
         onOpenChange={(open) => !open && setMoveFor(null)}
-        onMoved={(moved) => onRemoved(moved.id)}
+        onMoved={(moved) => {
+          // A folder move stays in this project's list; the caller regroups it.
+          if (onChanged && moved.projectId === moveFor?.projectId)
+            onChanged(conversations.map((item) => (item.id === moved.id ? moved : item)));
+          else onRemoved(moved.id);
+        }}
         onToast={onToast}
       />
       <Dialog open={actionFor !== null} onOpenChange={(open) => !open && closeDialog()}>

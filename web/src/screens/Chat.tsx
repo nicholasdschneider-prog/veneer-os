@@ -457,6 +457,7 @@ export function Chat({
   // The project this chat belongs to: the prop for a new chat, or the fetched
   // value for an existing one. Drives the back button's destination.
   const [projectId, setProjectId] = useState<string | null>(projectIdProp);
+  const [folderId, setFolderId] = useState<string | null>(null);
   const [projectName, setProjectName] = useState<string | null>(null);
   const [projects, setProjects] = useState<Project[]>([]);
   // Paint-first from the in-memory cache on mount (see transcriptCache above):
@@ -1097,6 +1098,7 @@ export function Chat({
       setCanManage(r.conversation.canManage);
       setCanChangeVisibility(r.conversation.canChangeVisibility);
       setProjectId(r.conversation.projectId);
+      setFolderId(r.conversation.folderId ?? null);
       if (contextRevisionRef.current === contextRevision) setContextTokens(r.conversation.contextTokens);
       setAutomation(r.conversation.automation);
     }).catch(() => undefined);
@@ -3544,9 +3546,12 @@ export function Chat({
       </Dialog>
 
       <MoveChatDialog
-        conversation={moveDialogOpen && !isNew ? { id: conversationId, title, projectId } : null}
+        conversation={moveDialogOpen && !isNew ? { id: conversationId, title, projectId, folderId } : null}
         onOpenChange={setMoveDialogOpen}
-        onMoved={(moved) => setProjectId(moved.projectId)}
+        onMoved={(moved) => {
+          setProjectId(moved.projectId);
+          setFolderId(moved.folderId ?? null);
+        }}
         onToast={onToast}
       />
       <AlertDialog open={deleteDialogOpen} onOpenChange={(open) => !menuBusy && setDeleteDialogOpen(open)}>

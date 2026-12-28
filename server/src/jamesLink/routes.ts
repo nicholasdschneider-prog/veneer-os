@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type Database from 'better-sqlite3';
 import { getThread, listThreads, resolveThreadId, threadMessages, setFollowed, STARTED_BY, THREAD_STATUSES } from './registry.js';
 import type { JamesLink } from './service.js';
+import { createProjectFolder, deleteProjectFolder, FOLDER_NAME_MAX, FolderError, renameProjectFolder } from '../conversations/folders.js';
 import { JAMES_API_DOCS } from './docs.js';
 import { describeRule } from './ui/gateway.js';
 import { ALLOWED } from './ui/rules.js';
@@ -87,6 +88,7 @@ const InboxAckBody = z.object({ through: z.number().int().min(0) });
 const CancelBody = z.object({ reason: z.string().trim().max(500).optional() }).optional();
 const NewThreadBody = z.object({
   project_id: z.string().trim().min(1),
+  folder_id: z.string().trim().min(1).nullable().optional(),
   title: z.string().trim().min(1).max(200),
   text: z.string().trim().min(1).max(20_000),
 });
@@ -94,6 +96,8 @@ const BotMessageBody = z.object({ text: z.string().trim().min(1).max(20_000), ex
 const StatusBody = z.object({ expected_turn: z.number().int().min(0).optional() }).optional();
 const FollowBody = z.object({ follow: z.boolean() });
 const ProjectBody = z.object({ project_id: z.string().trim().min(1) });
+const FolderBody = z.object({ folder_id: z.string().trim().min(1).nullable() });
+const FolderNameBody = z.object({ name: z.string().trim().min(1).max(FOLDER_NAME_MAX) });
 const MoveBuildBody = z.union([
   z.object({ position: z.number().int().min(1) }).strict(),
   z.object({ before: z.number().int().min(1) }).strict(),
@@ -122,9 +126,52 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
               (SELECT MAX(c.last_active_at) FROM conversations c WHERE c.project_id = p.id) AS last_activity
          FROM projects p LEFT JOIN assistants a ON a.id = p.default_assistant_id AND a.deleted_at IS NULL
         ORDER BY p.sort_order IS NULL, p.sort_order, p.name COLLATE NOCASE`,
-    ).all();
-    res.json({ ok: true, projects });
+    ).all() as { project_id: string }[];
+    const folders = db.prepare(
+      `SELECT f.project_id, f.id AS folder_id, f.name,
+              (SELECT COUNT(*) FROM conversations c WHERE c.folder_id = f.id AND c.archived = 0) AS open_threads
+         FROM project_folders f ORDER BY f.sort_order, f.name`,
+    ).all() as { project_id: string; folder_id: string; name: string; open_threads: number }[];
+    res.json({
+      ok: true,
+      projects: projects.map((p) => ({
+        ...p,
+        folders: folders.filter((f) => f.project_id === p.project_id).map(({ project_id: _project, ...folder }) => folder),
+      })),
+    });
   });
+
+  // Sidebar folders inside a project; not the workspace directory.
+  const folderRoute = (handler: (req: Request, res: Response, projectId: string) => void) => (req: Request, res: Response) => {
+    const projectId = String(req.params.id);
+    if (!db.prepare('SELECT 1 FROM projects WHERE id = ?').get(projectId)) { res.status(404).json({ ok: false, error: 'unknown_project' }); return; }
+    try {
+      handler(req, res, projectId);
+    } catch (err) {
+      if (!(err instanceof FolderError)) throw err;
+      res.status(err.status).json({ ok: false, error: err.code, detail: err.message });
+    }
+  };
+  const folderName = (req: Request, res: Response) => {
+    const body = FolderNameBody.safeParse(req.body);
+    if (!body.success) res.status(400).json({ ok: false, error: `name is required (1-${FOLDER_NAME_MAX} characters)` });
+    return body.success ? body.data.name : null;
+  };
+  router.post('/projects/:id/folders', folderRoute((req, res, projectId) => {
+    const name = folderName(req, res);
+    if (name === null) return;
+    const { folder, created } = createProjectFolder(db, projectId, name);
+    res.status(created ? 201 : 200).json({ ok: true, created, folder: { folder_id: folder.id, name: folder.name } });
+  }));
+  router.patch('/projects/:id/folders/:folderId', folderRoute((req, res, projectId) => {
+    const name = folderName(req, res);
+    if (name === null) return;
+    const folder = renameProjectFolder(db, projectId, String(req.params.folderId), name);
+    res.json({ ok: true, folder: { folder_id: folder.id, name: folder.name } });
+  }));
+  router.delete('/projects/:id/folders/:folderId', folderRoute((req, res, projectId) => {
+    res.json({ ok: true, unfiled_threads: deleteProjectFolder(db, projectId, String(req.params.folderId)) });
+  }));
 
   router.post('/threads', (req, res) => {
     const body = NewThreadBody.safeParse(req.body);
@@ -135,7 +182,7 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
         : { ok: false, error: 'project_id, title and text are required' });
       return;
     }
-    void link.createThread({ projectId: body.data.project_id, title: body.data.title, text: body.data.text }).then((result) => {
+    void link.createThread({ projectId: body.data.project_id, folderId: body.data.folder_id, title: body.data.title, text: body.data.text }).then((result) => {
       if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
       const { status_code, ...rest } = result;
       res.status(status_code).json(rest);
@@ -219,6 +266,14 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
       if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
       res.json(result);
     }).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
+  });
+
+  router.post('/threads/:id/folder', (req, res) => {
+    const body = FolderBody.safeParse(req.body);
+    if (!body.success) { res.status(400).json({ ok: false, error: 'folder_id is required: a folder id from GET /projects, or null to take the thread out of its folder' }); return; }
+    const result = link.moveToFolder(req.params.id, body.data.folder_id);
+    if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
+    res.json(result);
   });
 
   router.post('/threads/:id/follow', (req, res) => {

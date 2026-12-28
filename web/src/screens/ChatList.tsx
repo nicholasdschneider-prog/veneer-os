@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { Fragment, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import {
   Bot,
   CalendarClock,
@@ -42,6 +42,7 @@ import {
   saveChatListFilter,
   type ChatListFilter,
 } from '../lib/chatListFilter';
+import { groupChatsByFolder, mergeChatRows } from '../lib/chatFolders';
 import { whenVisible } from '@/lib/whenVisible';
 
 const NO_PENDING_NEW_CHATS: readonly PendingNewChat[] = [];
@@ -50,11 +51,12 @@ const NO_PENDING_NEW_CHATS: readonly PendingNewChat[] = [];
 // the Chats screen (e.g. to Settings) and reloads. Best-effort — storage errors
 // (private mode, quota) just fall back to nothing expanded.
 const EXPANDED_KEY = 'chatlist.expandedProjects';
+const EXPANDED_FOLDERS_KEY = 'chatlist.expandedFolders';
 const AUTOMATIONS_EXPANDED_KEY = 'chatlist.automationsExpanded';
 
-function loadExpanded(): Set<string> {
+function loadExpanded(key = EXPANDED_KEY): Set<string> {
   try {
-    const raw = localStorage.getItem(EXPANDED_KEY);
+    const raw = localStorage.getItem(key);
     if (!raw) return new Set();
     const ids = JSON.parse(raw);
     return Array.isArray(ids) ? new Set(ids.filter((id) => typeof id === 'string')) : new Set();
@@ -63,9 +65,9 @@ function loadExpanded(): Set<string> {
   }
 }
 
-function saveExpanded(expanded: Set<string>): void {
+function saveExpanded(expanded: Set<string>, key = EXPANDED_KEY): void {
   try {
-    localStorage.setItem(EXPANDED_KEY, JSON.stringify([...expanded]));
+    localStorage.setItem(key, JSON.stringify([...expanded]));
   } catch {
     // ignore storage failures
   }
@@ -288,6 +290,45 @@ function AutomationsList({
   );
 }
 
+/** One folder inside an open project: a row that expands to its chats. */
+export function ChatFolderSection({
+  name,
+  count,
+  unread,
+  open,
+  onToggle,
+  children,
+}: {
+  name: string;
+  count: number;
+  unread: boolean;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  const Icon = open ? FolderOpen : Folder;
+  return (
+    <section>
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={open}
+        className="flex w-full min-w-0 items-center gap-2 rounded-xl px-3 py-2.5 text-left active:bg-accent"
+      >
+        <Icon className="size-4 shrink-0 text-muted-foreground" />
+        <span className="truncate text-sm font-medium">{name}</span>
+        {!open && count > 0 ? (
+          <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{count}</span>
+        ) : null}
+        {!open && unread ? (
+          <span role="img" className="size-1.5 shrink-0 rounded-full bg-brand" aria-label="Unread" />
+        ) : null}
+      </button>
+      {open ? <div className="mb-1 ml-3 pl-1.5">{children}</div> : null}
+    </section>
+  );
+}
+
 export function ChatList({
   displayName,
   role,
@@ -353,7 +394,8 @@ export function ChatList({
   // so collapsing/re-expanding is instant and only the open ones poll.
   // Seeded from localStorage so the open/closed set survives navigating away
   // (e.g. to Settings) and back, and across reloads.
-  const [expanded, setExpanded] = useState<Set<string>>(loadExpanded);
+  const [expanded, setExpanded] = useState<Set<string>>(() => loadExpanded());
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => loadExpanded(EXPANDED_FOLDERS_KEY));
   const [projectChats, setProjectChats] = useState<Record<string, Conversation[] | null>>({});
   const projectChatsRef = useRef(projectChats);
   projectChatsRef.current = projectChats;
@@ -484,6 +526,20 @@ export function ChatList({
     listedTopLevel,
     ...projects.map((project) => listedChatsForProject(project.id)),
   ]);
+
+  // Open the folder holding the selected chat, once per chat and folder, so a
+  // manual collapse still sticks.
+  const revealedChatId = selectedId ?? focusedId;
+  const revealedFolderId = revealedChatId
+    ? projects
+        .flatMap((project) => groupChatsByFolder(listedChatsForProject(project.id) ?? [], project.folders).folders)
+        .find((group) => group.chats.some((chat) => chat.id === revealedChatId))?.folder.id ?? null
+    : null;
+  useEffect(() => {
+    if (!revealedFolderId) return;
+    setExpandedFolders((prev) => (prev.has(revealedFolderId) ? prev : new Set(prev).add(revealedFolderId)));
+  }, [revealedChatId, revealedFolderId]);
+  useEffect(() => saveExpanded(expandedFolders, EXPANDED_FOLDERS_KEY), [expandedFolders]);
 
   const unreadTopLevel = filterUnread(listedTopLevel, stickyUnreadIds);
   const unreadProjectMatches =
@@ -722,9 +778,31 @@ export function ChatList({
                   const projectActionVisibility = projectActionVisibilityClasses(isActive);
                   const projectSecondaryVisibility = projectSecondaryActionClasses(isActive);
                   const projectDividerVisibility = projectActionVisibilityClasses(isActive, 'inline-block');
+                  // Folders first: the "recent 10" limit applies to unfiled chats
+                  // only, so an older chat never makes its folder look empty.
+                  const grouped = groupChatsByFolder(listedChats ?? [], p.folders);
+                  const folderGroups = unreadView
+                    ? grouped.folders.filter((group) => group.chats.length > 0)
+                    : grouped.folders;
                   const pagination = listedChats === null
                     ? null
-                    : getConversationListPagination(listedChats, revealedId, 'activity');
+                    : getConversationListPagination(grouped.unfiled, revealedId, 'activity');
+                  const listProps = {
+                    flat: true,
+                    orderBy: 'activity' as const,
+                    onOpen: (cid: string) => openChat(cid, p.id),
+                    selectedId,
+                    focusedId,
+                    onToast,
+                    onRemoved: (cid: string) =>
+                      setProjectChats((prev) => ({
+                        ...prev,
+                        [p.id]: (prev[p.id] ?? []).filter((c) => c.id !== cid),
+                      })),
+                    // Each list holds only its own group, so merge rather than replace.
+                    onChanged: (next: Conversation[]) =>
+                      setProjectChats((prev) => ({ ...prev, [p.id]: mergeChatRows(prev[p.id] ?? [], next) })),
+                  };
                   const selectedChatIsOlder =
                     pagination !== null && pagination.selectedTopLevelIndex >= 10;
                   const showAllChats = showAllProjectChats.has(p.id) || selectedChatIsOlder;
@@ -842,23 +920,33 @@ export function ChatList({
                             <p className="px-3 py-3 text-sm text-muted-foreground">Loading…</p>
                           ) : (
                             <>
+                              {folderGroups.map(({ folder, chats }) => (
+                                <ChatFolderSection
+                                  key={folder.id}
+                                  name={folder.name}
+                                  count={chats.length}
+                                  unread={chats.some((chat) => chat.unread)}
+                                  open={unreadView || expandedFolders.has(folder.id)}
+                                  onToggle={() =>
+                                    setExpandedFolders((prev) => {
+                                      const next = new Set(prev);
+                                      if (!next.delete(folder.id)) next.add(folder.id);
+                                      return next;
+                                    })
+                                  }
+                                >
+                                  <ConversationList
+                                    {...listProps}
+                                    conversations={chats}
+                                    emptyState={<p className="px-3 py-2 text-sm text-muted-foreground">No chats yet</p>}
+                                  />
+                                </ChatFolderSection>
+                              ))}
                               <ConversationList
-                                conversations={listedChats ?? []}
-                                flat
-                                orderBy="activity"
+                                {...listProps}
+                                conversations={grouped.unfiled}
                                 maxTopLevel={showAllChats ? undefined : 10}
-                                onOpen={(cid) => openChat(cid, p.id)}
-                                selectedId={selectedId}
-                                focusedId={focusedId}
-                                onToast={onToast}
-                                onRemoved={(cid) =>
-                                  setProjectChats((prev) => ({
-                                    ...prev,
-                                    [p.id]: (prev[p.id] ?? []).filter((c) => c.id !== cid),
-                                  }))
-                                }
-                                onChanged={(next) => setProjectChats((prev) => ({ ...prev, [p.id]: next }))}
-                                emptyState={projectJobs.length || projectPlaceholders.length ? null : (
+                                emptyState={projectJobs.length || projectPlaceholders.length || (listedChats ?? []).length ? null : (
                                   // Ghost row: shaped like the chat row that will replace it,
                                   // so nothing shifts when the first agent appears.
                                   <button

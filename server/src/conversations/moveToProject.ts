@@ -6,7 +6,8 @@ import type Database from 'better-sqlite3';
  * provider instruction hash are cleared so the next turn re-freezes the new
  * project's instructions and re-sends them; the working folder is resolved
  * from the row each turn, so it moves on its own. Browser profile bindings
- * are project-scoped and are dropped (stop the chat's browser first).
+ * are project-scoped and are dropped (stop the chat's browser first), and so is
+ * the sidebar folder, which belongs to the old project.
  */
 export function moveConversationToProject(database: Database.Database, conversationId: string, projectId: string | null): void {
   const sideChats = database
@@ -16,7 +17,7 @@ export function moveConversationToProject(database: Database.Database, conversat
   database.transaction(() => {
     const update = database.prepare(
       `UPDATE conversations
-          SET project_id = ?, instruction_snapshot_json = NULL, instruction_snapshot_at = NULL,
+          SET project_id = ?, folder_id = NULL, instruction_snapshot_json = NULL, instruction_snapshot_at = NULL,
               provider_instruction_hash = NULL
         WHERE id = ?`,
     );

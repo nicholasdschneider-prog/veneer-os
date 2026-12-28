@@ -33,7 +33,7 @@ describe('new project folder selection for every role', () => {
     const project = {
       id: 'new-project', slug: 'member-project', name: 'Member Project', instructions: '',
       appearance: { primaryColor: '', accentColor: '', backgroundColor: '', font: '', notes: '' },
-      rootDir: clear ? null : '/srv/projects/member-chosen', defaultAgent: null, sortOrder: 0,
+      folders: [], rootDir: clear ? null : '/srv/projects/member-chosen', defaultAgent: null, sortOrder: 0,
       createdAt: '2026-09-11T00:00:00Z', chatCount: 0, lastActiveAt: null,
     };
     vi.mocked(api.createProject).mockResolvedValue({ project });

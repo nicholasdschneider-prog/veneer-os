@@ -7,6 +7,7 @@ import express from 'express';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { migrate } from '../src/db/migrate.js';
 import type { AppContext } from '../src/context.js';
+import { createProjectFolder, deleteProjectFolder, listProjectFolders, renameProjectFolder } from '../src/conversations/folders.js';
 import { createApiRouter } from '../src/routes/api.js';
 
 const MIGRATIONS = path.join(path.dirname(fileURLToPath(import.meta.url)), '../src/db/migrations');
@@ -129,5 +130,68 @@ describe('PATCH /conversations/:id projectId', () => {
     const result = await patch('unfile-me', { projectId: null, title: 'Renamed' });
     expect(result.status).toBe(200);
     expect(row('unfile-me').instruction_snapshot_json).toBe('{"kept":true}');
+  });
+});
+
+describe('PATCH /conversations/:id folderId', () => {
+  const all = (id: string) => db.prepare('SELECT * FROM conversations WHERE id = ?').get(id) as Record<string, unknown>;
+
+  it('files a chat mid-reply and changes nothing but folder_id', async () => {
+    const { folder } = createProjectFolder(db, 'old', 'Impression_Vibe');
+    db.prepare("INSERT INTO veneer_browser_profiles (id, client_scope, project_id, name, created_by, owner_user_id) VALUES ('prof', 's', 'old', 'P', 1, 1)").run();
+    db.prepare("INSERT INTO veneer_browser_conversation_profiles (conversation_id, client_scope, project_id, profile_id) VALUES ('other', 's', 'old', 'prof')").run();
+    const before = all('other');
+    expect(before.instruction_snapshot_json).toBe('{"stale":true}');
+    browserStop.mockClear();
+    status = 'working';
+    try {
+      const result = await patch('other', { folderId: folder.id });
+      expect(result.status).toBe(200);
+      expect(result.json.conversation).toMatchObject({ projectId: 'old', folderId: folder.id });
+    } finally {
+      status = 'idle';
+    }
+    expect(all('other')).toEqual({ ...before, folder_id: folder.id });
+    expect(db.prepare("SELECT 1 FROM veneer_browser_conversation_profiles WHERE conversation_id = 'other'").get()).toBeTruthy();
+    expect(browserStop).not.toHaveBeenCalled();
+    const projects = (await (await fetch(`${base}/api/projects`)).json()) as { projects: { id: string; folders: unknown[] }[] };
+    expect(projects.projects.find((p) => p.id === 'old')?.folders).toEqual([{ id: folder.id, name: 'Impression_Vibe', sortOrder: 0 }]);
+  });
+
+  it("rejects another project's folder, side chats and automation runs", async () => {
+    const foreign = createProjectFolder(db, 'new', 'Elsewhere').folder.id;
+    expect((await patch('other', { folderId: foreign })).status).toBe(400);
+    expect((await patch('other', { folderId: 'missing' })).status).toBe(400);
+    expect((await patch('side', { folderId: foreign })).status).toBe(400);
+    expect((await patch('unfile-me', { folderId: foreign })).status).toBe(400);
+    db.prepare("UPDATE conversations SET channel = 'automation' WHERE id = 'parent'").run();
+    expect((await patch('parent', { folderId: foreign })).status).toBe(400);
+    db.prepare("UPDATE conversations SET channel = 'web' WHERE id = 'parent'").run();
+  });
+
+  it('keeps the folder through archive, and a project move clears or replaces it', async () => {
+    const folder = all('other').folder_id;
+    await patch('other', { archived: true });
+    await patch('other', { archived: false });
+    expect(all('other').folder_id).toBe(folder);
+    await patch('other', { projectId: 'new' });
+    expect(all('other')).toMatchObject({ project_id: 'new', folder_id: null });
+    await patch('other', { projectId: 'old', folderId: folder });
+    expect(all('other')).toMatchObject({ project_id: 'old', folder_id: folder });
+    await patch('other', { folderId: null });
+    expect(all('other').folder_id).toBeNull();
+  });
+
+  it('creates once per name, renames, and deletes without losing chats', async () => {
+    const first = listProjectFolders(db, 'old')[0]!;
+    expect(createProjectFolder(db, 'old', 'impression_vibe')).toEqual({ folder: first, created: false });
+    const second = createProjectFolder(db, 'old', 'Salem_Wildwood').folder;
+    expect(() => renameProjectFolder(db, 'old', second.id, 'IMPRESSION_VIBE')).toThrow(/has that name/);
+    expect(renameProjectFolder(db, 'old', second.id, 'salem_wildwood').name).toBe('salem_wildwood');
+    expect(() => renameProjectFolder(db, 'new', second.id, 'X')).toThrow(/no such folder/);
+    await patch('other', { folderId: second.id });
+    expect(deleteProjectFolder(db, 'old', second.id)).toBe(1);
+    expect(all('other')).toMatchObject({ project_id: 'old', folder_id: null });
+    expect(listProjectFolders(db, 'old')).toEqual([first]);
   });
 });
