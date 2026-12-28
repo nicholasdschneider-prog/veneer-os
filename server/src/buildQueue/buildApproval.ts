@@ -100,6 +100,17 @@ export function requestMayStartBuild(
   return turnMayStartBuild(db, req.agentExecutionConversationId ?? req.agentConversationId);
 }
 
+/** Who may let a scheduled automation report to James: the owner directly, or a
+ * live turn the owner (or James, whose link posts as the owner) started. Runs,
+ * wake-ups, bot messages and queued builds, which a run can start, never qualify. */
+export function requestMaySetJamesReporting(
+  db: Database.Database,
+  req: { user?: { id: number }; agentConversationId?: string; agentExecutionConversationId?: string },
+): boolean {
+  if (!req.agentConversationId) return !!req.user && buildApproverIds(db).includes(req.user.id);
+  return approvingTurn(db, req.agentExecutionConversationId ?? req.agentConversationId) !== null;
+}
+
 /** A bot may answer a technical chat that wrote to it in the last week; only
  * opening a new request to Boris or Platform Dev needs Nick's turn. */
 export function isReplyToTechnical(db: Database.Database, sourceId: string, targetId: string): boolean {

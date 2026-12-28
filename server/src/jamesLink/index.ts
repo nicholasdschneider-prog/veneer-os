@@ -42,6 +42,7 @@ export function startJamesLink(ctx: AppContext, api: Router) {
     steerToChat: async (conversationId, text) => ctx.manager.steerMessage(conversationId, text, ownerId()),
     statusOf: (conversationId) => ctx.manager.statusOf(conversationId),
     stopBrowser: async (conversationId) => ctx.manager.veneerBrowserConversationStop?.(ownerId(), conversationId),
+    showNotice: (conversationId, notice) => { ctx.manager.bus.emit('event', conversationId, notice); },
     log: (message) => console.warn(message),
   });
   current = link;

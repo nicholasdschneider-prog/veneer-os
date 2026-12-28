@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { ConversationEvent } from '../runtime/events.js';
+import { surfacedNotice, surfaceToHuman } from '../coordination/botLane.js';
 import type { Mailer } from './mail.js';
 import { createJamesConversation, UnknownProjectError } from './create.js';
 import { moveConversationToProject } from '../conversations/moveToProject.js';
@@ -66,6 +67,8 @@ export interface JamesLinkDeps {
   statusOf(conversationId: string): Promise<string>;
   /** Stop the chat's browser before a project move drops its project-scoped profile binding. */
   stopBrowser?(conversationId: string): Promise<unknown>;
+  /** Show an already saved notice live in an open chat; starts no turn. */
+  showNotice?(conversationId: string, notice: ConversationEvent): void;
   sleep?(ms: number): Promise<void>;
   log?(message: string): void;
 }
@@ -79,8 +82,13 @@ export const NOTIFY_AUTHORITY_MS = 24 * 3_600_000;
 /** report_to_james must come from a routine run delivered this recently. */
 export const REPORT_WINDOW_MS = 3 * 3_600_000;
 
+/** The readable copy of a scheduled task's report in the chat set on the task. */
+export interface ReportCopy { thread_id: string; status: 'posted' | 'failed'; error: string | null }
+
+interface ReportSource { id: string; name: string; schedule: unknown; timezone: string | null; scheduledTask?: { copyThreadId: string | null } }
+
 export type NotifyResult =
-  | { ok: true; replay: boolean; idempotency_key: string; thread_id: string; authority_turn: number; ledger_turn: number | null; push_id: number | null; status: string; attempts: number; emailed_to: string | null; last_error: string | null }
+  | { ok: true; replay: boolean; idempotency_key: string; thread_id: string; authority_turn: number; ledger_turn: number | null; push_id: number | null; status: string; attempts: number; emailed_to: string | null; last_error: string | null; copy?: ReportCopy }
   | { ok: false; status: number; error: string; detail?: string };
 
 export function etClock(ms: number): { date: string; hour: number; minute: number } {
@@ -596,7 +604,7 @@ export class JamesLink {
    * (web restart mid-turn), the latest delivered bot-routine wake-up from the
    * last 3 hours decides.
    */
-  private reportingRoutine(conversationId: string): { ok: true; id: string; name: string; schedule: unknown; timezone: string | null } | { ok: false; detail: string } {
+  private reportingRoutine(conversationId: string): ({ ok: true } & ReportSource) | { ok: false; detail: string } {
     const meta = this.turnMeta.get(conversationId);
     if (meta && (meta.james || meta.originKind !== 'wakeup')) return { ok: false, detail: 'The current turn is not a run of one of this bot\'s routines.' };
     const wake = this.db.prepare(
@@ -617,12 +625,80 @@ export class JamesLink {
   }
 
   /**
-   * report_to_james (build #1351): what a routine run set to report to James
+   * The flagged scheduled task this run chat belongs to (build #1439), or null
+   * when the chat is no task's run. Every turn of the run counts, including its
+   * own wake-ups and queued builds, for 3 hours from the run's start; a turn
+   * started by James or by another bot does not.
+   */
+  private reportingTask(conversationId: string, executionConversationId?: string): ({ ok: true } & ReportSource) | { ok: false; detail: string } | null {
+    const run = this.db.prepare(
+      `SELECT r.started_at, t.id, t.name, t.schedule_json, t.timezone, t.enabled, t.report_to_james, t.report_copy_thread_id
+         FROM scheduled_task_runs r JOIN scheduled_tasks t ON t.id = r.scheduled_task_id
+        WHERE r.conversation_id = ? ORDER BY r.started_at DESC, r.rowid DESC LIMIT 1`,
+    ).get(conversationId) as {
+      started_at: string; id: string; name: string; schedule_json: string; timezone: string; enabled: number;
+      report_to_james: number; report_copy_thread_id: string | null;
+    } | undefined;
+    if (!run) return null;
+    if (!run.report_to_james) return { ok: false, detail: `Automation "${run.name}" is not set to report to James (update_scheduled_task report_to_james true, only by the owner or James relaying the owner).` };
+    if (!run.enabled) return { ok: false, detail: `Automation "${run.name}" is paused.` };
+    const kind = this.turnMeta.get(conversationId);
+    if ((executionConversationId && executionConversationId !== conversationId) || kind?.james || kind?.originKind === 'agent') {
+      return { ok: false, detail: 'The current turn was started by a message to this run chat, not by the automation run itself.' };
+    }
+    // started_at is SQLite UTC without a zone.
+    const at = Date.parse(/[zZ]$/.test(run.started_at) ? run.started_at : `${run.started_at.replace(' ', 'T')}Z`);
+    if (!Number.isFinite(at) || at < this.deps.now() - REPORT_WINDOW_MS) return { ok: false, detail: `This run of "${run.name}" started more than 3 hours ago.` };
+    let schedule: unknown;
+    try { schedule = JSON.parse(run.schedule_json); } catch { schedule = run.schedule_json; }
+    return { ok: true, id: run.id, name: run.name, schedule, timezone: run.timezone, scheduledTask: { copyThreadId: run.report_copy_thread_id } };
+  }
+
+  /**
+   * The readable copy of a report in the chat set on the task. Called only
+   * after the alert was handed off; it is a saved notice plus a ledger row
+   * (so James's API shows it), never a turn, a push or a change to what that
+   * thread is waiting on. Any failure is reported and leaves the alert alone.
+   */
+  private copyReport(input: { threadId: string; taskName: string; key: string; text: string; urgentForNick?: UrgentForNick; alertStatus: string }): ReportCopy {
+    const { threadId } = input;
+    try {
+      const head = `Copy of ${input.urgentForNick ? `an urgent (${input.urgentForNick})` : 'a'} report to James from this automation. Alert status: ${input.alertStatus}.`;
+      const row = this.db.transaction(() => {
+        const before = getThread(this.db, threadId);
+        const surfaced = surfaceToHuman(this.db, {
+          ownerId: threadId, laneConversationId: null, threadId: null, kind: 'digest',
+          sourceLabel: `automation ${input.taskName}`, summary: `${head}\n\n${input.text}`, requestKey: `james-report:${input.key}`,
+        });
+        const stamped = stampMessage(this.db, {
+          conversationId: threadId, direction: 'from_veneer', author: 'veneer', via: 'automation_report_copy', sourceRef: `report-copy:${input.key}`,
+          text: `[From automation "${input.taskName}"] ${head}\n\n${input.text}`,
+        }, this.deps.now());
+        if (!stamped) throw new Error('chat not found');
+        this.db.prepare('UPDATE james_threads SET status = ?, followed = ?, question_since = ?, question_pushed_at = ? WHERE conversation_id = ?')
+          .run(before?.status ?? 'open', before?.followed ?? 0, before?.question_since ?? null, before?.question_pushed_at ?? null, threadId);
+        return surfaced.duplicate ? null : surfaced.row;
+      })();
+      // Saved already; a chat that is not open live simply shows it on the next load.
+      if (row) {
+        try { this.deps.showNotice?.(threadId, surfacedNotice(row)); } catch (err) { this.log(`report copy saved but not shown live in ${threadId}: ${(err as Error).message}`); }
+      }
+      return { thread_id: threadId, status: 'posted', error: null };
+    } catch (err) {
+      const message = (err as Error).message;
+      this.log(`report copy into ${threadId} failed: ${message}`);
+      return { thread_id: threadId, status: 'failed', error: /FOREIGN KEY/i.test(message) ? 'the copy chat does not exist' : message };
+    }
+  }
+
+  /**
+   * report_to_james (build #1351): what a routine run, or (build #1439) a
+   * scheduled task's run, set to report to James
    * found. Pushed as a routine_alert item; urgent_for_nick makes it urgent
    * (POSTed at once past the batch window and daily cap, emailed at once if the
    * webhook fails). Idempotent by key like notify_james; never follows.
    */
-  async reportToJames(input: { conversationId: string; text: string; idempotencyKey: string; urgentForNick?: UrgentForNick }): Promise<NotifyResult> {
+  async reportToJames(input: { conversationId: string; executionConversationId?: string; text: string; idempotencyKey: string; urgentForNick?: UrgentForNick }): Promise<NotifyResult> {
     const { conversationId, idempotencyKey: key } = input;
     const text = input.text.trim();
     const textHash = crypto.createHash('sha256').update(text).digest('hex');
@@ -634,8 +710,9 @@ export class JamesLink {
       }
       return this.notification(conversationId, key);
     }
-    const routine = this.reportingRoutine(conversationId);
-    if (!routine.ok) return { ok: false, status: 403, error: 'not_a_reporting_routine', detail: routine.detail };
+    const task = this.reportingTask(conversationId, input.executionConversationId);
+    const routine = task ?? this.reportingRoutine(conversationId);
+    if (!routine.ok) return { ok: false, status: 403, error: task ? 'not_a_reporting_task' : 'not_a_reporting_routine', detail: routine.detail };
     const claimed = this.db.prepare(
       'INSERT OR IGNORE INTO james_notifications (idempotency_key, conversation_id, text_hash, authority_turn, created_at) VALUES (?, ?, ?, 0, ?)',
     ).run(key, conversationId, textHash, iso(this.deps.now())).changes > 0;
@@ -646,10 +723,10 @@ export class JamesLink {
     }, this.deps.now());
     if (!stamped) return { ok: false, status: 404, error: 'thread_not_found' };
     this.db.prepare('UPDATE james_threads SET followed = ? WHERE conversation_id = ?').run(followedBefore, conversationId);
-    const gate = pushEligibility(this.db, { source: 'routine_report', conversationId, urgent: !!input.urgentForNick, idempotencyKey: key, routineId: routine.id }, this.deps.now());
+    const gate = pushEligibility(this.db, { source: 'routine_report', conversationId, urgent: !!input.urgentForNick, idempotencyKey: key, routineId: routine.id, scheduledTask: !!routine.scheduledTask }, this.deps.now());
     const verdict = this.enqueueGated(conversationId, 'notify', stamped.turn, {
       author: 'veneer', excerpt: excerpt(text), text, idempotency_key: key,
-      routine: { id: routine.id, name: routine.name, schedule: routine.schedule, timezone: routine.timezone },
+      routine: { id: routine.id, name: routine.name, schedule: routine.schedule, timezone: routine.timezone, ...(routine.scheduledTask ? { kind: 'scheduled_task' } : {}) },
       ...(input.urgentForNick ? { urgent_for_nick: input.urgentForNick } : {}),
     }, gate);
     this.db.prepare('UPDATE james_notifications SET ledger_turn = ? WHERE idempotency_key = ?').run(stamped.turn, key);
@@ -658,8 +735,12 @@ export class JamesLink {
     const row = this.db.prepare('SELECT push_id FROM james_push_events WHERE id = ?').get(verdict.eventId) as { push_id: number | null };
     if (row.push_id) this.db.prepare('UPDATE james_notifications SET push_id = ? WHERE idempotency_key = ?').run(row.push_id, key);
     const result = this.notification(conversationId, key);
-    if (result.ok && !row.push_id) return { ...result, replay: false, status: row.push_id === 0 ? 'inbox' : 'queued' };
-    return result.ok ? { ...result, replay: false } : result;
+    if (!result.ok) return result;
+    const sent = { ...result, replay: false, ...(row.push_id ? {} : { status: row.push_id === 0 ? 'inbox' : 'queued' }) };
+    // The alert always goes first; the copy cannot change its outcome.
+    const copyThreadId = routine.scheduledTask?.copyThreadId;
+    if (!copyThreadId) return sent;
+    return { ...sent, copy: this.copyReport({ threadId: copyThreadId, taskName: routine.name, key, text, urgentForNick: input.urgentForNick, alertStatus: sent.status }) };
   }
 
   /**

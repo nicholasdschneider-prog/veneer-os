@@ -29,7 +29,8 @@ decides every POST. Only these are pushed:
 - `routine_alert` (build #1351): `report_to_james` from a run of a bot routine that is set to report to James
   (`save_bot_routine` `report_to_james: true`, only when Nick or James relaying him asked; migration 0207). The tool is
   refused outside such a run (403 `not_a_reporting_routine`). `urgent_for_nick` makes it urgent; the item carries
-  `routine {id, name, schedule, timezone}`; and James's own test pushes.
+  `routine {id, name, schedule, timezone}`. Since build #1439 (2026-12-28, migration 0212) a scheduled automation may
+  do the same when `scheduled_tasks.report_to_james` is on (see below); and James's own test pushes.
 
 Everything else is an inbox row (`james_push_events` with `push_id = 0` and a `kind`): stopped wake-up chains, slow
 approved actions, progress and status replies, build acks, status-only scheduled checks, threads Nick started (he sees
@@ -95,6 +96,22 @@ different body is 409 `idempotency_conflict`; 5xx responses are not stored.
 
 James writing in a bot's standing chat does not make him follow it. The turn that starts with his marked message is
 recorded in `james_threads.james_answer_turn_id`, and only that turn's reply is pushed (`answers_james: true`).
+
+## Scheduled automations that report to James (build #1439, 2026-12-28)
+
+- `scheduled_tasks.report_to_james` (default 0) lets a task's runs call `report_to_james`. Only the owner, or a turn the
+  owner or James started, can change it (`update_scheduled_task`, 403 otherwise). A run, its wake-ups and its queued
+  builds cannot. Migration 0212 turned it on for "GotFoam · Order care" only.
+- The call must come from the run chat of an enabled, flagged task, within 3 hours of that run starting. Wake-ups and
+  queued builds inside the run chat count; turns started by James or another bot there do not. Refusals are 403
+  `not_a_reporting_task` with the reason.
+- The item is a `routine_alert` whose `routine` names the automation, with `kind: "scheduled_task"`. Idempotency,
+  `urgent_for_nick`, the webhook-failure email and `read_james_notification` are the same as for routines.
+- `scheduled_tasks.report_copy_thread_id` optionally names one chat for a copy; the run cannot choose it. The copy is
+  written after the alert was handed off: a labelled notice in the chat (up to 4,000 characters) and a ledger message
+  (`via: automation_report_copy`, full text, next turn number). It starts no agent turn, pushes nothing and leaves the
+  thread's status alone. The result carries `copy {thread_id, status: posted|failed, error}`; a failed copy leaves the
+  alert sent.
 
 ## Decision cards (Phase 1 of UI parity, 2026-12-23)
 

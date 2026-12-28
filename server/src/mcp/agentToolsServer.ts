@@ -416,7 +416,7 @@ const TOOLS: ToolDef[] = [
   {
     name: 'report_to_james',
     description:
-      'From a run of one of THIS bot\'s own routines that is set to report to James (save_bot_routine report_to_james true, set only when the owner or James relaying the owner asked), tell James what the routine found: something broken, a failed or nearly failed call with its root cause and the fix already underway, or a watched reply that needs Nick. Refused outside such a run. Send one self-contained message (what happened, verified facts with sources, what you already did, what Nick must decide), with a stable idempotency_key; a retry with the same key and text sends nothing. Set urgent_for_nick (money, customer, phone, order or outage) when something broke that Nick must see now: it reaches James at once, skipping his batching and daily cap. Without it the report joins James\'s next batch. Quiet runs report nothing. Read it back with read_james_notification.',
+      'From a run of one of THIS bot\'s own routines that is set to report to James (save_bot_routine report_to_james true), or from the run chat of a scheduled automation set to report to James (update_scheduled_task report_to_james true) within 3 hours of the run starting, tell James what the run found; both are set only when the owner or James relaying the owner asked. Report something broken, a failed or nearly failed call with its root cause and the fix already underway, or a watched reply that needs Nick. Refused outside such a run. Send one self-contained message (what happened, verified facts with sources, what you already did, what Nick must decide), with a stable idempotency_key; a retry with the same key and text sends nothing. Set urgent_for_nick (money, customer, phone, order or outage) when something broke that Nick must see now: it reaches James at once, skipping his batching and daily cap. Without it the report joins James\'s next batch. Quiet runs report nothing. An automation with a copy chat also posts a labelled copy there after the alert; the result\'s copy says posted or failed, and a failed copy never means the alert failed, so do not resend. Read it back with read_james_notification.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -625,7 +625,7 @@ const TOOLS: ToolDef[] = [
   {
     name: 'update_scheduled_task',
     description:
-      "Edit any supported field on one scheduled agent/automation by exact task id: name, complete prompt, schedule, timezone, pause/resume state, pin, workspace project, agent type, provider, model, or thinking level. Only provided fields change; omitted fields are preserved. Use list_scheduled_tasks/read_scheduled_task first and never guess an ambiguous target. To change timing, provide schedule_type plus its complete required timing fields; timezone may change by itself.",
+      "Edit any supported field on one scheduled agent/automation by exact task id: name, complete prompt, schedule, timezone, pause/resume state, pin, workspace project, agent type, provider, model, thinking level, or whether its runs may report to James. Only provided fields change; omitted fields are preserved. Use list_scheduled_tasks/read_scheduled_task first and never guess an ambiguous target. To change timing, provide schedule_type plus its complete required timing fields; timezone may change by itself.",
     inputSchema: {
       type: 'object',
       properties: {
@@ -667,6 +667,14 @@ const TOOLS: ToolDef[] = [
         effort: {
           type: ['string', 'null'],
           description: 'New thinking level supported by the selected model. Null uses the provider default.',
+        },
+        report_to_james: {
+          type: 'boolean',
+          description: 'Let this automation\'s runs call report_to_james. Works only in a turn the owner, or James relaying the owner, started and asked for it; a scheduled run cannot change it. Omit to preserve it.',
+        },
+        report_copy_thread_id: {
+          type: ['string', 'null'],
+          description: 'Exact id of the one ordinary chat that gets a readable copy of each report, or null for none. Same authority as report_to_james. Omit to preserve it.',
         },
       },
       required: ['task_id'],
@@ -1061,6 +1069,7 @@ function renderScheduledTask(task: Record<string, unknown>, includePrompt: boole
     `Thinking: ${String(task.effort ?? '(provider default)')}`,
     `Workspace: ${task.projectId ? `${String(task.projectName ?? '(unnamed project)')} (${String(task.projectId)})` : 'Automations workspace'}`,
     `Pinned in Chats: ${task.pinned === true ? 'yes' : 'no'}`,
+    `Reports to James: ${task.reportToJames === true ? `yes${task.reportCopyThreadId ? `, with a copy in chat ${String(task.reportCopyThreadId)}` : ''}` : 'no'}`,
     `Next run: ${nextRun}`,
     `Next runs: ${upcomingRuns.length ? upcomingRuns.join(', ') : '(none)'}`,
   ];
@@ -1736,6 +1745,8 @@ async function callTool(
       for (const field of ['name', 'prompt', 'timezone', 'enabled', 'pinned'] as const) {
         if (args[field] !== undefined) patch[field] = args[field];
       }
+      if (args.report_to_james !== undefined) patch.reportToJames = args.report_to_james;
+      if (args.report_copy_thread_id !== undefined) patch.reportCopyThreadId = args.report_copy_thread_id === null ? null : String(args.report_copy_thread_id);
       if (args.project_id !== undefined) patch.projectId = args.project_id === null ? null : String(args.project_id);
       if (args.assistant !== undefined) patch.assistantSlug = String(args.assistant);
       if (args.provider !== undefined) patch.provider = String(args.provider);

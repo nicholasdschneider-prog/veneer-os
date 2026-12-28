@@ -23,6 +23,7 @@ import type {
   UserConnectorRow,
 } from '../db/db.js';
 import { canUserAccessModel, modelsVisibleToUser } from './modelAccess.js';
+import { requestMaySetJamesReporting } from '../buildQueue/buildApproval.js';
 import { effectiveApiKey } from '../secrets/apiKeys.js';
 import {
   DEFAULT_SCHEDULE_TIME_ZONE,
@@ -81,6 +82,8 @@ const PatchSchema = z
     provider: ProviderSchema.optional(),
     model: z.string().trim().min(1).max(100).nullable().optional(),
     effort: z.string().trim().min(1).max(40).nullable().optional(),
+    reportToJames: z.boolean().optional(),
+    reportCopyThreadId: z.string().trim().min(1).max(100).nullable().optional(),
   })
   .refine((v) => Object.keys(v).length > 0, 'no fields');
 
@@ -170,6 +173,8 @@ export function createScheduledTasksRouter(
       triggerError: task.trigger_error,
       enabled: task.enabled === 1,
       pinned: task.pin_order !== null,
+      reportToJames: task.report_to_james === 1,
+      reportCopyThreadId: task.report_copy_thread_id,
       projectId: task.project_id,
       projectName: task.project_id
         ? ((projectName.get(task.project_id) as { name: string } | undefined)?.name ?? null)
@@ -611,6 +616,26 @@ export function createScheduledTasksRouter(
       res.status(404).json({ ok: false, error: 'Scheduled task not found' });
       return;
     }
+    const { reportToJames, reportCopyThreadId } = body.data;
+    if (reportToJames !== undefined || reportCopyThreadId !== undefined) {
+      if (!requestMaySetJamesReporting(db, req)) {
+        res.status(403).json({
+          ok: false,
+          error: 'Only the owner, or James relaying the owner, can change report_to_james or its copy thread, in a turn they started. A scheduled run cannot change it for itself.',
+        });
+        return;
+      }
+      if (reportCopyThreadId) {
+        const target = db.prepare(
+          `SELECT channel, EXISTS (SELECT 1 FROM coordination_lanes l WHERE l.conversation_id = c.id) AS lane
+             FROM conversations c WHERE id = ? AND user_id = ?`,
+        ).get(reportCopyThreadId, req.user!.id) as { channel: string; lane: number } | undefined;
+        if (!target || target.channel === 'automation' || target.lane) {
+          res.status(400).json({ ok: false, error: 'The copy thread must be the exact id of one of your ordinary chats, not a run chat or a bot lane' });
+          return;
+        }
+      }
+    }
     if (task.trigger_kind === 'event' && (body.data.schedule || body.data.timezone)) {
       res.status(400).json({ ok: false, error: 'Event automations do not have schedules' });
       return;
@@ -691,6 +716,12 @@ export function createScheduledTasksRouter(
         execution.effort,
         task.id,
       );
+      if (reportToJames !== undefined) {
+        db.prepare('UPDATE scheduled_tasks SET report_to_james = ? WHERE id = ?').run(Number(reportToJames), task.id);
+      }
+      if (reportCopyThreadId !== undefined) {
+        db.prepare('UPDATE scheduled_tasks SET report_copy_thread_id = ? WHERE id = ?').run(reportCopyThreadId, task.id);
+      }
       if (body.data.pinned === true && task.pin_order === null) {
         db.prepare(
           `UPDATE scheduled_tasks

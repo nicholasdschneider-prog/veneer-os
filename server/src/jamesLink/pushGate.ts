@@ -18,7 +18,7 @@ import type { ThreadRow } from './registry.js';
  *   failure             something broke (approved action blocked, Brock relay
  *                       down, an unknown system notice) — always urgent;
  *   notify              a notify_james a human in that chat directed;
- *   routine_alert       report_to_james from a run of a routine set to report to James;
+ *   routine_alert       report_to_james from a run of a routine or scheduled task set to report to James;
  *   test                James's own test push.
  *
  * Everything else is an inbox row James can pull (GET /api/james/inbox) and the
@@ -65,8 +65,8 @@ export type GateEvent =
   }
   | { source: 'system'; conversationId: string; systemKind: string; data?: Record<string, unknown>; text: string }
   | { source: 'notify'; conversationId: string; urgent: boolean; idempotencyKey: string }
-  /** report_to_james from a run of a routine the owner set to report to James (build #1351). */
-  | { source: 'routine_report'; conversationId: string; urgent: boolean; idempotencyKey: string; routineId: string };
+  /** report_to_james from a run of a routine (build #1351) or scheduled task (build #1439) the owner set to report to James. */
+  | { source: 'routine_report'; conversationId: string; urgent: boolean; idempotencyKey: string; routineId: string; scheduledTask?: boolean };
 
 /** System notices that are never pushed: James reads them in the inbox or digest. */
 const INBOX_SYSTEM = new Set(['wake_chain_stopped']);
@@ -122,7 +122,7 @@ export function pushEligibility(db: Database.Database, event: GateEvent, nowMs: 
   const id = event.conversationId;
 
   if (event.source === 'routine_report') {
-    return push('routine_alert', `routine ${event.routineId} reported to James`, sha(`routine|${event.routineId}|${event.idempotencyKey}`), event.urgent);
+    return push('routine_alert', `${event.scheduledTask ? 'scheduled task' : 'routine'} ${event.routineId} reported to James`, sha(`routine|${event.routineId}|${event.idempotencyKey}`), event.urgent);
   }
   if (event.source === 'notify') {
     return push('notify', 'a human in this chat directed telling James', sha(`notify|${id}|${event.idempotencyKey}`), event.urgent);

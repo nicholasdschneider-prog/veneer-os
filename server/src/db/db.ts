@@ -327,6 +327,10 @@ export interface ScheduledTaskRow {
   trigger_error: string | null;
   /** Manual position in Automations; null = not pinned. */
   pin_order: number | null;
+  /** 1 = its run chats may call report_to_james (set only by the owner or James relaying the owner). */
+  report_to_james: number;
+  /** The one chat that gets a readable copy of each report; null = no copy. */
+  report_copy_thread_id: string | null;
   next_run_at: string | null;
   last_run_at: string | null;
   created_at: string;

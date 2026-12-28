@@ -53,6 +53,8 @@ beforeAll(async () => {
   app.use(express.json());
   app.use((req, _res, next) => {
     req.user = users.get(Number(req.headers['x-user'] ?? 1)) as UserRow;
+    req.agentConversationId = req.get('x-agent');
+    req.agentExecutionConversationId = req.get('x-agent');
     next();
   });
   app.use(
@@ -471,5 +473,47 @@ describe('scheduled tasks routes', () => {
     expect(created.status).toBe(400);
     expect(created.json.error).toContain('Invalid event trigger source');
     expect(createTrigger).not.toHaveBeenCalled();
+  });
+});
+
+describe('report_to_james on scheduled tasks (build #1439)', () => {
+  const patch = (id: string, body: object, headers: Record<string, string> = {}) =>
+    fetch(`${base}/api/scheduled-tasks/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  const chat = (id: string, channel = 'web', user = 1) => db.prepare(
+    `INSERT INTO conversations (id, assistant_id, user_id, title, provider, native_session_id, channel) VALUES (?, 1, ?, ?, 'codex', ?, ?)`,
+  ).run(id, user, id, `${id}-n`, channel);
+  const live = (id: string, origin: object | null = null) => db.prepare(
+    `INSERT INTO pending_turns (conversation_id, prompt, actor_user_id, origin_json, status) VALUES (?, 'x', 1, ?, 'pending')`,
+  ).run(id, origin ? JSON.stringify(origin) : null);
+
+  it('is off by default, set only by the owner or their turn, and kept by other edits', async () => {
+    const created = await (await fetch(`${base}/api/scheduled-tasks`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Care', prompt: 'check', schedule: { type: 'daily', time: '09:00' }, reportToJames: true }),
+    })).json() as { scheduledTask: { id: string; reportToJames: boolean; reportCopyThreadId: string | null } };
+    const id = created.scheduledTask.id;
+    expect(created.scheduledTask).toMatchObject({ reportToJames: false, reportCopyThreadId: null });
+
+    chat('rj-run', 'automation'); live('rj-run');
+    db.prepare(`INSERT INTO scheduled_task_runs (id, scheduled_task_id, conversation_id, scheduled_for, trigger, status) VALUES ('rj-r', ?, 'rj-run', 'now', 'scheduled', 'running')`).run(id);
+    chat('rj-build'); live('rj-build', { kind: 'build_queue' });
+    chat('rj-wake'); live('rj-wake', { kind: 'wakeup' });
+    for (const agent of ['rj-run', 'rj-build', 'rj-wake', 'source']) {
+      expect((await patch(id, { reportToJames: true }, { 'x-agent': agent })).status).toBe(403);
+      expect((await patch(id, { reportCopyThreadId: 'source' }, { 'x-agent': agent })).status).toBe(403);
+    }
+    // A run may still edit what it always could.
+    expect((await patch(id, { name: 'Care 2' }, { 'x-agent': 'rj-run' })).status).toBe(200);
+
+    chat('rj-owner'); live('rj-owner');
+    expect((await (await patch(id, { reportToJames: true, reportCopyThreadId: 'source' }, { 'x-agent': 'rj-owner' })).json()).scheduledTask)
+      .toMatchObject({ reportToJames: true, reportCopyThreadId: 'source' });
+    expect((await (await patch(id, { prompt: 'check twice', enabled: false })).json()).scheduledTask)
+      .toMatchObject({ reportToJames: true, reportCopyThreadId: 'source', prompt: 'check twice' });
+
+    chat('rj-other', 'web', 2);
+    for (const bad of ['missing', 'rj-run', 'rj-other']) expect((await patch(id, { reportCopyThreadId: bad })).status).toBe(400);
+    expect((await (await patch(id, { reportToJames: false, reportCopyThreadId: null })).json()).scheduledTask)
+      .toMatchObject({ reportToJames: false, reportCopyThreadId: null });
   });
 });

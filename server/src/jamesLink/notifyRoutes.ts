@@ -43,12 +43,13 @@ export function createJamesNotifyRouter(getLink: () => JamesLink | null) {
       res.json(result);
     }).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
   });
-  /** report_to_james: only from a run of this chat's own routine that is set to report to James. */
+  /** report_to_james: only from a run of this chat's own routine, or the run chat of a scheduled task, that is set to report to James. */
   router.post('/report', (req, res) => {
     const body = ReportBody.safeParse(req.body);
     if (!body.success) { res.status(400).json({ ok: false, error: 'text and idempotency_key (8-200 printable characters) are required; urgent_for_nick (money, customer, phone, order or outage) is optional' }); return; }
     void getLink()!.reportToJames({
       conversationId: req.agentConversationId!,
+      executionConversationId: req.agentExecutionConversationId,
       text: body.data.text,
       idempotencyKey: body.data.idempotency_key,
       urgentForNick: body.data.urgent_for_nick,
