@@ -40,7 +40,7 @@ export function OpenDecision({ text }: { text: string }) {
   return (
     <section aria-label="Open decision" className="flex shrink-0 flex-col gap-1 rounded-2xl bg-amber-400 px-8 py-5 text-black max-lg:px-5 lg:max-h-[38vh] lg:overflow-y-auto">
       <p className="text-lg font-medium">Open decision</p>
-      <p className={cn('font-semibold tracking-tight text-pretty', text.length <= 110 ? 'text-4xl' : text.length <= 260 ? 'text-3xl' : text.length <= 500 ? 'text-2xl' : 'text-xl')}><Inline text={text} /></p>
+      <p className={cn('font-semibold tracking-tight text-pretty', text.length <= 60 ? 'text-4xl' : text.length <= 220 ? 'text-3xl' : text.length <= 500 ? 'text-2xl' : 'text-xl')}><Inline text={text} /></p>
     </section>
   );
 }
@@ -58,18 +58,19 @@ function Pane({ title, count, className, bodyClassName, children }: { title: str
   );
 }
 
-/** Room for a column's text: short values stay on one line, long text gets a wider one. */
-function columnWidth(table: StageTable, index: number): string {
+/** Room for a column's text: short values stay on one line, long text gets a wider one. Nobody scrolls the TV sideways, so there a table of up to 6 columns wraps to fit. */
+function columnWidth(table: StageTable, index: number): CSSProperties {
   const longest = Math.max(...table.rows.map((row) => (row[index] ?? '').replace(/\]\([^)]*\)|https?:\/\/\S+|[*`[\]]/g, '').length), Math.min(table.columns[index]!.length, 12));
-  return `${Math.max(7, Math.min(longest + 1, longest > 50 ? 26 : 17))}ch`;
+  const width = Math.max(7, Math.min(longest + 1, longest > 50 ? 26 : 17));
+  return { '--column': `${width}ch`, '--column-tv': `${table.columns.length <= 6 ? Math.min(width, 11) : width}ch` } as CSSProperties;
 }
 
 export function ComparisonTable({ table }: { table: StageTable }) {
-  const cell = 'border-b border-border py-3 pr-7 align-top';
+  const cell = 'border-b border-border py-3 pr-7 align-top lg:py-2.5 lg:pr-5';
   // Kept in view while the rest scrolls sideways, so a row always says whose it is.
   const first = 'sticky left-0 bg-background max-lg:max-w-[40vw]';
   return (
-    <table className="w-full border-separate border-spacing-0 text-left text-base tabular-nums lg:data-wide:text-sm" data-wide={table.columns.length > 6 || undefined}>
+    <table className="w-full border-separate border-spacing-0 text-left text-base tabular-nums lg:text-sm">
       <thead>
         <tr>{table.columns.map((column, i) => <th key={i} scope="col" className={cn(cell, 'sticky top-0 bg-background pt-0 align-bottom font-medium text-muted-foreground', i === 0 ? cn(first, 'z-20') : 'z-10')}><Inline text={column} /></th>)}</tr>
       </thead>
@@ -77,7 +78,7 @@ export function ComparisonTable({ table }: { table: StageTable }) {
         {table.rows.map((row, r) => (
           <tr key={r}>
             {table.columns.map((_, i) => {
-              const content = <div style={{ '--column': columnWidth(table, i) } as CSSProperties} className={cn('wrap-break-word', i === 0 ? 'lg:min-w-(--column)' : 'min-w-(--column)')}><Inline text={row[i] ?? ''} /></div>;
+              const content = <div style={columnWidth(table, i)} className={cn('wrap-break-word', 'lg:min-w-(--column-tv)', i > 0 && 'max-lg:min-w-(--column)')}><Inline text={row[i] ?? ''} /></div>;
               return i === 0 ? <th key={i} scope="row" className={cn(cell, first, 'z-10 font-medium')}>{content}</th> : <td key={i} className={cell}>{content}</td>;
             })}
           </tr>
