@@ -24,6 +24,10 @@ describe('groupChatsByFolder', () => {
     expect(ids(grouped.folders[1]!.chats)).toEqual(['filed']);
   });
 
+  it('lists everything as unfiled when the server sends no folders yet', () => {
+    expect(groupChatsByFolder([chat('a')], undefined)).toEqual({ folders: [], unfiled: [chat('a')] });
+  });
+
   it('treats an unknown folder as unfiled and survives an origin loop', () => {
     const grouped = groupChatsByFolder([chat('a', 'gone'), chat('b', null, 'c'), chat('c', null, 'b')], folders);
     expect(ids(grouped.unfiled)).toEqual(['a', 'b', 'c']);

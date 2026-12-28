@@ -9,7 +9,7 @@ type FolderedChat = Pick<Conversation, 'id' | 'folderId' | 'originConversationId
  */
 export function groupChatsByFolder<T extends FolderedChat>(
   chats: readonly T[],
-  folders: readonly ProjectFolder[],
+  folders: readonly ProjectFolder[] = [],
 ): { folders: { folder: ProjectFolder; chats: T[] }[]; unfiled: T[] } {
   const byId = new Map(chats.map((chat) => [chat.id, chat]));
   const groups = new Map<string, T[]>(folders.map((folder) => [folder.id, []]));

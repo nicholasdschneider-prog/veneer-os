@@ -542,8 +542,8 @@ export interface ProjectFolder {
 }
 
 export interface Project {
-  /** Sidebar folders, in display order. */
-  folders: ProjectFolder[];
+  /** Sidebar folders, in display order. Absent from a server older than this bundle. */
+  folders?: ProjectFolder[];
   id: string;
   slug: string;
   name: string;
