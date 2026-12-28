@@ -19,7 +19,7 @@ it('names the release a process was started from, and null for the checkout buil
 
 it('every service logs its release at boot and web/runner report it on /healthz', () => {
   const read = (rel: string) => fs.readFileSync(fileURLToPath(new URL(`../src/${rel}`, import.meta.url)), 'utf8');
-  for (const [entry, service] of [['index.ts', 'veneer-pro'], ['runner/index.ts', 'veneer-pro-runner'], ['appRunner/index.ts', 'veneer-pro-app-runner'], ['terminalService/index.ts', 'veneer-pro-term']])
+  for (const [entry, service] of [['index.ts', 'veneer-pro'], ['runner/index.ts', 'veneer-pro-runner'], ['appRunner/index.ts', 'veneer-pro-app-runner'], ['terminalService/index.ts', 'veneer-pro-term'], ['callHud/service/index.ts', 'veneer-pro-call']])
     expect(read(entry)).toContain(`loadEnvFile();\nlogRunningRelease('${service}');`);
   expect(read('index.ts')).toContain("runner: 'healthy', release: runningRelease().id");
   expect(read('runner/ipcServer.ts')).toContain('{ ok: true, release: runningRelease().id }');

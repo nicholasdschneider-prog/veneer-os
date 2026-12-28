@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Veneer Pro call service: places Live Call HUD calls, receives the audio copy
+  and transcribes it (docs/live-call-hud-scope.md). Its own job, so shipping web
+  never interrupts a live transcript. The phone call itself runs at the provider
+  and survives a restart of this service; the transcript does not.
+
+  Reference copy. The live agent is rendered from this template by the installer
+  into ~/Library/LaunchAgents/, with __TOKENS__ replaced. The installer's
+  call-service-only option installs this job alone (installer/call-service.mjs).
+
+  There is no EnvironmentFile equivalent in launchd, so the service reads
+  ~/.config/veneer-pro/env itself (server/src/envFile.ts).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.veneer.pro.call</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__NODE__</string>
+    <string>__SERVICE_ROOT__/server/dist/callHud/service/index.js</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__CODE_DIR__</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <!-- Mirrors systemd RestartSec=1. Below 10s launchd would otherwise throttle. -->
+  <key>ThrottleInterval</key>
+  <integer>1</integer>
+
+  <key>StandardOutPath</key>
+  <string>__LOG_DIR__/veneer-pro-call.log</string>
+  <key>StandardErrorPath</key>
+  <string>__LOG_DIR__/veneer-pro-call.log</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- Everything else comes from the env file the service loads itself. -->
+    <key>PATH</key>
+    <string>__PATH__</string>
+    <key>VP_ENV_FILE</key>
+    <string>__ENV_FILE__</string>
+    <!-- The service home holds Pro's OWN runtime state, kept apart from the
+         login user's. It is named explicitly because it is not the same thing
+         as HOME: a Full Access agent runs with the login account's HOME so
+         git/gh/ssh find this machine's credentials, and VP_SERVICE_HOME is how
+         its children still find Pro's directories. Linux sets the same pair
+         from the env file, where both are the `veneer` account's home. -->
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>VP_SERVICE_HOME</key>
+    <string>__HOME__</string>
+  </dict>
+</dict>
+</plist>

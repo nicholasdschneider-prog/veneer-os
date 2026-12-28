@@ -111,7 +111,7 @@ test('verification catches a changed release and plists never point at one', (t)
 
 test('service plists launch through the release root token and the watchdog follows web', (t) => {
   const { app, data } = fixture(t);
-  for (const plist of ['com.veneer.pro', 'com.veneer.pro.runner', 'com.veneer.pro.app-runner', 'com.veneer.pro.term', 'com.veneer.web-watchdog']) {
+  for (const plist of ['com.veneer.pro', 'com.veneer.pro.runner', 'com.veneer.pro.app-runner', 'com.veneer.pro.term', 'com.veneer.pro.call', 'com.veneer.web-watchdog']) {
     const xml = fs.readFileSync(path.join(repo, 'deploy', 'launchd', `${plist}.plist`), 'utf8');
     assert.match(xml, /__SERVICE_ROOT__\/server\/dist\//, plist);
     assert.doesNotMatch(xml, /__CODE_DIR__\/server\/dist\//, plist);

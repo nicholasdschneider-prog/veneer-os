@@ -10,8 +10,9 @@ There is no fleet, no control plane, and no remote instance. One machine, one in
 ## Layout
 
 - `server/` — Express 4 + ws + better-sqlite3 + zod (TypeScript strict, ESM, Node 24). Binds
-  127.0.0.1 only. Runs as four services: web, runner (agent execution), app-runner (Mini Apps),
-  and the terminal service.
+  127.0.0.1 only. Runs as five services: web, runner (agent execution), app-runner (Mini Apps),
+  the terminal service, and the call service (Live Call HUD, `:3104`; installed on its own with
+  `node installer/install-darwin.mjs --call-service-only`).
 - `web/` — Vite + React 19 + Tailwind 4 mobile-first PWA. Built output is served statically by
   the server.
 - `installer/` — `install-darwin.mjs` plus the document-tool provisioners.

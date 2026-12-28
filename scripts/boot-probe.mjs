@@ -77,6 +77,7 @@ const port = setting('PORT', '3100');
 const runnerPort = setting('VP_RUNNER_PORT', '3101');
 const appRunnerPort = setting('VP_APP_RUNNER_PORT', '3102');
 const termPort = setting('VP_TERM_PORT', '3103');
+const callPort = setting('VP_CALL_PORT', '3104');
 const cdpPort = setting('VP_DESKTOP_CDP_PORT', '9223');
 const supermemoryPort = setting('VP_SUPERMEMORY_PORT', '6767');
 // Access may answer before the request reaches the tunnel. Probe the owned
@@ -91,6 +92,7 @@ const mailFrom = setting('VP_BOOT_PROBE_FROM', '');
 // instance: "mac-studio.local" answers "which box died?".
 const hostLabel = setting('VP_BOOT_PROBE_HOST', os.hostname().replace(/\.local$/, ''));
 const serviceHome = setting('VP_SERVICE_HOME', path.join(home, 'veneer-pro-home'));
+const callServiceInstalled = fs.existsSync(path.join(home, 'Library', 'LaunchAgents', 'com.veneer.pro.call.plist'));
 const supermemoryBin = path.join(home, '.supermemory', 'bin', 'supermemory-server');
 
 // --- checks -----------------------------------------------------------------
@@ -110,6 +112,7 @@ const CHECKS = [
   // The terminal service owns every browser shell; it must be back after a
   // reboot even though no web restart ever touches it.
   httpCheck('veneer-pro term', `http://127.0.0.1:${termPort}/healthz`, [200]),
+  ...(callServiceInstalled ? [httpCheck('veneer-pro call', `http://127.0.0.1:${callPort}/healthz`, [200])] : []),
   ...(fs.existsSync(supermemoryBin)
     ? [httpCheck('supermemory', `http://127.0.0.1:${supermemoryPort}/v3/health`, [200])]
     : []),
@@ -210,6 +213,7 @@ async function bootContext() {
     'com.veneer.pro.runner',
     'com.veneer.pro.app-runner',
     'com.veneer.pro.term',
+    ...(callServiceInstalled ? ['com.veneer.pro.call'] : []),
     'com.veneer.supermemory',
     'com.veneer.chrome',
   ]) {

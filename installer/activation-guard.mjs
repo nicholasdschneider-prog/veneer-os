@@ -12,16 +12,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { assertRunnerRestartSafe } from '../scripts/restart-safety.mjs';
 import { readEnvFile } from './env.mjs';
-import { activeRelease } from '../scripts/releases.mjs';
+import { activeRelease, assertNoLiveCall, CALL_SERVICE } from '../scripts/releases.mjs';
 import { assertWithinWindow } from './window.mjs';
 
 /** Jobs that start release bytes. A bounded reload touches only these. */
-export const RELEASE_JOB_LABELS = ['com.veneer.pro', 'com.veneer.pro.runner', 'com.veneer.pro.app-runner', 'com.veneer.pro.term', 'com.veneer.web-watchdog'];
+export const RELEASE_JOB_LABELS = ['com.veneer.pro', 'com.veneer.pro.runner', 'com.veneer.pro.app-runner', 'com.veneer.pro.term', 'com.veneer.pro.call', 'com.veneer.web-watchdog'];
 export const LABEL_SERVICE = {
   'com.veneer.pro': 'veneer-pro',
   'com.veneer.pro.runner': 'veneer-pro-runner',
   'com.veneer.pro.app-runner': 'veneer-pro-app-runner',
   'com.veneer.pro.term': 'veneer-pro-term',
+  'com.veneer.pro.call': CALL_SERVICE,
   'com.veneer.web-watchdog': 'web-watchdog',
 };
 
@@ -121,6 +122,7 @@ export async function assertReloadSafe({ phase, jobs, dataDir, serverPackage, ma
   if (!jobs.length) return;
   try {
     assertRunnerRestartSafe({ targets: jobs, dataDir, serverPackage, allowActive, maintenanceApproved });
+    if (jobs.includes('com.veneer.pro.call')) assertNoLiveCall({ dataDir, serverPackage });
   } catch (error) {
     throw new Error(`${phase}: ${error.message}`);
   }

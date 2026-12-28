@@ -26,18 +26,25 @@
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const RELEASE_SERVICES = ['veneer-pro', 'veneer-pro-runner', 'veneer-pro-app-runner', 'veneer-pro-term'];
+export const RELEASE_SERVICES = ['veneer-pro', 'veneer-pro-runner', 'veneer-pro-app-runner', 'veneer-pro-term', 'veneer-pro-call'];
 /** Entry script inside a release (or checkout) root, per service. */
 export const SERVICE_ENTRY = {
   'veneer-pro': 'server/dist/index.js',
   'veneer-pro-runner': 'server/dist/runner/index.js',
   'veneer-pro-app-runner': 'server/dist/appRunner/index.js',
   'veneer-pro-term': 'server/dist/terminalService/index.js',
+  'veneer-pro-call': 'server/dist/callHud/service/index.js',
 };
+/** Added after the first releases: a host may not have its job, and an older release has no entry for it. */
+export const CALL_SERVICE = 'veneer-pro-call';
+/** The services a release can run. Only the call service may be absent; anything else missing still fails activation. */
+export const releaseServicesIn = (dataDir, id, services = RELEASE_SERVICES) =>
+  services.filter((service) => service !== CALL_SERVICE || fs.existsSync(path.join(releasesDir(dataDir), id, SERVICE_ENTRY[service])));
 // Everything the built services read relative to their own location: both dist
 // trees, the package.json files that make dist ESM, and the provider runtime
 // provisioner the web reaches with ../../../installer (codex/grok device auth).
@@ -353,7 +360,26 @@ export const SERVICE_LABEL = {
   'veneer-pro-runner': 'com.veneer.pro.runner',
   'veneer-pro-app-runner': 'com.veneer.pro.app-runner',
   'veneer-pro-term': 'com.veneer.pro.term',
+  'veneer-pro-call': 'com.veneer.pro.call',
 };
+
+/**
+ * Restarting the call service ends the live transcript, so it waits for the call
+ * to finish. Used by restart.mjs and the installer. A row older than any call can
+ * last (contract.ts MAX_CALL_SECONDS plus slack) is a leftover, not a live call.
+ */
+export function assertNoLiveCall({ dataDir, serverPackage, now = Date.now() }) {
+  const file = path.join(dataDir, 'veneer-pro.db');
+  if (!fs.existsSync(file)) return;
+  const Database = createRequire(serverPackage)('better-sqlite3');
+  const db = new Database(file, { readonly: true, fileMustExist: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='hud_calls'").get()) return;
+    if (db.prepare("SELECT 1 FROM hud_calls WHERE state NOT IN ('ended','failed') AND created_ms > ?").get(now - 2.5 * 60 * 60 * 1000)) {
+      throw new Error('a Live Call HUD call is in progress: restarting the call service would end its transcript. Wait for the call to finish.');
+    }
+  } finally { db.close(); }
+}
 
 function defaultDataDir() {
   const envFile = process.env.VP_ENV_FILE || path.join(os.homedir(), '.config', 'veneer-pro', 'env');
