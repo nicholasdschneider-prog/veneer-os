@@ -166,6 +166,18 @@ export const SEARCH_CANDIDATE_CAP = 1500;
 export const SEARCH_MIN_TOKEN = 3;
 const PAGE = 30;
 
+/** Narrows a search to one project, or to one chat in it. */
+export interface SearchFilter { projectId: string; conversationId?: string }
+/**
+ * Ranking keeps only the best candidates, so a filter has to apply before that
+ * cut. The unary plus stops SQLite from running one text match per chat message.
+ */
+function rankingSql(filter?: SearchFilter): string {
+  const inside = !filter ? '' : ` AND +rowid IN (SELECT s.rowid FROM conversations c JOIN bot_search_documents s ON s.conversation_id=c.id WHERE c.project_id=?${filter.conversationId ? ' AND c.id=?' : ''})`;
+  return `SELECT rowid AS rid FROM bot_search_fts WHERE bot_search_fts MATCH ?${inside} ORDER BY rank, rowid DESC LIMIT ?`;
+}
+const rankingParams = (match: string, filter?: SearchFilter) => [match, ...(filter ? [filter.projectId, ...(filter.conversationId ? [filter.conversationId] : [])] : []), SEARCH_CANDIDATE_CAP];
+
 /**
  * Runs on the web process's only thread, so every step must stay cheap:
  * 1. rank candidate rowids from the FTS index alone (no document bodies read);
@@ -179,6 +191,7 @@ export function searchWork(
   offset = 0,
   source?: string,
   ranked?: number[],
+  filter?: SearchFilter,
 ) {
   const words = (query.match(/[\p{L}\p{N}_]+/gu) ?? [])
     .filter((t) => [...t].length >= SEARCH_MIN_TOKEN)
@@ -191,13 +204,12 @@ export function searchWork(
     ? ` AND (s.kind<>'huddle' OR EXISTS(SELECT 1 FROM huddle_messages hm JOIN huddle_members mem ON mem.huddle_id=hm.huddle_id WHERE 'huddle:'||hm.id=s.id AND mem.conversation_id='${source.replaceAll("'", "''")}'))`
     : '';
   const scope = `(c.visibility='team' OR c.user_id=${user.id}) AND ${businessScopeSql(user)} AND ${businessAgentSql(ctx.db, source)}`;
+  const inFilter = filter ? ` AND c.project_id=?${filter.conversationId ? ' AND c.id=?' : ''}` : '';
   // Ties break on newest rowid, so paging is stable.
   const candidates = ranked ?? (
     ctx.db
-      .prepare(
-        'SELECT rowid AS rid FROM bot_search_fts WHERE bot_search_fts MATCH ? ORDER BY rank, rowid DESC LIMIT ?',
-      )
-      .all(match, SEARCH_CANDIDATE_CAP) as { rid: number }[]
+      .prepare(rankingSql(filter))
+      .all(...rankingParams(match, filter)) as { rid: number }[]
   ).map((r) => r.rid);
   const truncated = candidates.length >= SEARCH_CANDIDATE_CAP;
   if (!candidates.length) return { results: [], hasMore: false, indexing: indexingCount(ctx, scope), truncated };
@@ -205,9 +217,9 @@ export function searchWork(
   const page = (
     ctx.db
       .prepare(
-        `SELECT s.rowid AS rid FROM json_each(?) j JOIN bot_search_documents s ON s.rowid=j.value JOIN conversations c ON c.id=s.conversation_id WHERE ${scope}${agentHuddle} ORDER BY j.key LIMIT ? OFFSET ?`,
+        `SELECT s.rowid AS rid FROM json_each(?) j JOIN bot_search_documents s ON s.rowid=j.value JOIN conversations c ON c.id=s.conversation_id WHERE ${scope}${agentHuddle}${inFilter} ORDER BY j.key LIMIT ? OFFSET ?`,
       )
-      .all(JSON.stringify(candidates), PAGE + 1, offset) as { rid: number }[]
+      .all(JSON.stringify(candidates), ...(filter ? [filter.projectId, ...(filter.conversationId ? [filter.conversationId] : [])] : []), PAGE + 1, offset) as { rid: number }[]
   ).map((r) => r.rid);
   const shown = page.slice(0, PAGE);
   const rows = shown.length
@@ -254,28 +266,28 @@ function indexingCount(ctx: AppContext, scope: string) {
 /** One CPU-heavy FTS ranking per database; no document bodies or authority cross the worker. */
 const rankingQueues = new WeakMap<object, Promise<unknown>>();
 const rankingDepth = new WeakMap<object, number>();
-export async function searchWorkCooperative(ctx: AppContext, user: UserRow, query: string, offset=0, source?: string) {
+export async function searchWorkCooperative(ctx: AppContext, user: UserRow, query: string, offset=0, source?: string, filter?: SearchFilter) {
   const depth=rankingDepth.get(ctx.db) ?? 0;
   if(depth>=8) throw new Error('Search capacity reached; try again later');
   rankingDepth.set(ctx.db,depth+1);
   const previous = rankingQueues.get(ctx.db) ?? Promise.resolve();
   const task = previous.catch(() => {}).then(async () => {
     const words = (query.match(/[\p{L}\p{N}_]+/gu) ?? []).filter(t => [...t].length >= SEARCH_MIN_TOKEN).slice(0,12);
-    if (!words.length) return searchWork(ctx,user,query,offset,source,[]);
+    if (!words.length) return searchWork(ctx,user,query,offset,source,[],filter);
     const match = words.map(t => '"'+t.replaceAll('"','""')+'"*').join(' AND ');
     // In-memory fixture databases keep the synchronous contract; production always uses a file.
     if (!ctx.db.name || ctx.db.name === ':memory:') {
       await new Promise<void>(resolve => setImmediate(resolve));
-      return searchWork(ctx,user,query,offset,source);
+      return searchWork(ctx,user,query,offset,source,undefined,filter);
     }
     const candidates = await new Promise<number[]>((resolve,reject) => {
       const worker = new Worker(`
         const {parentPort,workerData}=require('node:worker_threads');
         const Database=require(workerData.module);
         const db=new Database(workerData.file,{readonly:true,fileMustExist:true});
-        try { parentPort.postMessage(db.prepare('SELECT rowid AS rid FROM bot_search_fts WHERE bot_search_fts MATCH ? ORDER BY rank, rowid DESC LIMIT ?').all(workerData.match,workerData.cap).map(r=>r.rid)); }
+        try { parentPort.postMessage(db.prepare(workerData.sql).all(...workerData.params).map(r=>r.rid)); }
         finally { db.close(); }
-      `,{eval:true,workerData:{module:createRequire(import.meta.url).resolve('better-sqlite3'),file:ctx.db.name,match,cap:SEARCH_CANDIDATE_CAP}});
+      `,{eval:true,workerData:{module:createRequire(import.meta.url).resolve('better-sqlite3'),file:ctx.db.name,sql:rankingSql(filter),params:rankingParams(match,filter)}});
       const deadline=setTimeout(()=>{void worker.terminate().then(()=>reject(new Error('Search ranking deadline exceeded')),reject);},30000);
       let received=false;
       worker.once('message',value=>{received=true;clearTimeout(deadline);resolve(value);});
@@ -283,7 +295,7 @@ export async function searchWorkCooperative(ctx: AppContext, user: UserRow, quer
       worker.once('exit',code=>{clearTimeout(deadline);if(code!==0 || !received)reject(new Error('Search ranking unavailable'));});
     });
     // All scope, membership and body reads remain fresh on the owning connection.
-    return searchWork(ctx,user,query,offset,source,candidates);
+    return searchWork(ctx,user,query,offset,source,candidates,filter);
   });
   rankingQueues.set(ctx.db,task);
   try { return await task; } finally { rankingDepth.set(ctx.db,(rankingDepth.get(ctx.db) ?? 1)-1); if(rankingQueues.get(ctx.db)===task)rankingQueues.delete(ctx.db); }
