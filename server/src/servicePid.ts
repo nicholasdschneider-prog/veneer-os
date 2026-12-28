@@ -15,13 +15,15 @@ export type ServiceName =
   | 'veneer-pro'
   | 'veneer-pro-runner'
   | 'veneer-pro-app-runner'
-  | 'veneer-pro-term';
+  | 'veneer-pro-term'
+  | 'veneer-pro-call';
 
 export const SERVICE_NAMES: readonly ServiceName[] = [
   'veneer-pro',
   'veneer-pro-runner',
   'veneer-pro-app-runner',
   'veneer-pro-term',
+  'veneer-pro-call',
 ];
 
 export function pidFilePath(dataDir: string, service: ServiceName): string {

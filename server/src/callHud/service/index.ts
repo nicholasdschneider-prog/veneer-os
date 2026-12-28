@@ -7,7 +7,7 @@ import { ensureIpcSecret } from '../../runner/ipcSecret.js';
 import { effectiveApiKey } from '../../secrets/apiKeys.js';
 import { createDopplerTokenStore, DopplerRuntime } from '../../secrets/doppler.js';
 import { createSecretStore } from '../../secrets/store.js';
-import { writePidFile, type ServiceName } from '../../servicePid.js';
+import { writePidFile } from '../../servicePid.js';
 import { createShutdown } from '../../shutdown.js';
 import { twilioHudPhone } from '../twilio.js';
 import { CallService } from './calls.js';
@@ -38,8 +38,7 @@ const calls = new CallService({
 const server = createCallServer({ calls, ipcSecret: ensureIpcSecret(config.dataDir), accountSid: () => doppler.get('TWILIO_VOICE_ACCOUNT_SID') });
 // Before listening: a row still queued now belongs to a start that never reached this process.
 calls.reconcile();
-// Not yet listed in servicePid.ts; scripts/restart.mjs knows this pid file name.
-const clearPidFile = writePidFile(config.dataDir, 'veneer-pro-call' as string as ServiceName);
+const clearPidFile = writePidFile(config.dataDir, 'veneer-pro-call');
 
 server.listen(config.callPort, '127.0.0.1', () => {
   console.log(`[veneer-pro-call] listening on http://127.0.0.1:${config.callPort}`);
