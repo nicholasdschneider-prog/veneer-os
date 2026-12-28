@@ -56,3 +56,11 @@ Turn off the two remaining routines, repoint the references above, move or close
 - Dec 9 help@ task (67ab5c88) that was holding Tess's screens is done; the bots had been passing the chat id instead of the task id.
 - Archer's chat and all lanes are archived and the chief of staff designation is revoked. Registration, calls and notification settings needed James or Nick; see the thread for the final state.
 - Vendor mail in nicholasdschneider@gmail.com, nick@mphealth.net and nick@yaxo.ai is no longer screened by a Veneer bot.
+
+# Sweep, Dec 28, 2026 (James turn 4)
+
+- Cleaned: automations bbf6de74 (email signature), d379d8f0, c38e5bfc (paused), 0ad0a6f2; Clara, Piper and Tess skills and routines; theme AGENTS.md; to-do 19963a17; two shared memories; four memory notes.
+- Stopped com.archer.ngrok, a public tunnel to local port 3334 with nothing listening. The plist is in /Volumes/VeneerData/Veneer/archives/archer-ngrok-20261228.
+- Workspace folder (2.8 GB) copied to /Volumes/VeneerData/Veneer/archives/chief-of-staff-20261228 and checksum-verified.
+- Workspace removal: move chat f4131f81 (with its side chats) to the Veneer project, then delete project 98774d79. Deleting first would fail, because audit records point at those chats.
+- Kept as history: past chats, decisions, to-do notes and dated memory records.
