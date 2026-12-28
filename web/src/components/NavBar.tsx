@@ -7,6 +7,7 @@ import {
   CalendarDays,
   Ellipsis,
   MessageSquare,
+  Phone,
   Settings,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactElement, type ReactNode } from 'react';
@@ -69,6 +70,7 @@ export type NavKey =
   | 'messages'
   | 'guide'
   | 'bots'
+  | 'calls'
   | 'chats'
   | 'automations'
   | 'todos'
@@ -82,6 +84,7 @@ type Item = { key: NavSelection; label: string; icon: LucideIcon; hash: string }
 
 const CHATS: Item = { key: 'chats', label: 'Workspace', icon: MessageSquare, hash: '#/' };
 const BOTS: Item = { key: 'bots', label: 'Chats', icon: Bot, hash: '#/bots' };
+const CALLS: Item = { key: 'calls', label: 'Calls', icon: Phone, hash: '#/calls' };
 const GUIDE: Item = { key: 'guide', label: 'Bot guide', icon: BookOpen, hash: '#/bot-guide' };
 const SETTINGS: Item = { key: 'settings', label: 'Settings', icon: Settings, hash: '#/settings' };
 /** A focused member's whole rail: their bots' chats and the routines behind them. */
@@ -317,6 +320,7 @@ function UsageRailRings({
 export function NavShell({
   current,
   canManage,
+  isOwner = false,
   onNavigate,
   mobileHidden = false,
   chatOpen = false,
@@ -327,6 +331,8 @@ export function NavShell({
 }: {
   current: NavSelection;
   canManage: boolean;
+  /** Adds Calls, which only the owner may open. */
+  isOwner?: boolean;
   onNavigate: (hash: string) => void;
   mobileHidden?: boolean;
   focused?: boolean;
@@ -401,12 +407,13 @@ export function NavShell({
         hash: `#/apps/${encodeURIComponent(item.appId)}`,
       };
     });
-  const desktopItems = focused ? [BOTS, FOCUSED_AUTOMATIONS] : [CHATS, BOTS, GUIDE, ...configuredItems];
+  const calls = isOwner && !focused ? [CALLS] : [];
+  const desktopItems = focused ? [BOTS, FOCUSED_AUTOMATIONS] : [CHATS, BOTS, ...calls, GUIDE, ...configuredItems];
   // Mobile bar, left to right: Workspace · Chats · More · Claude ring ·
   // Settings. Every configured item, including Automations and pinned Mini Apps,
   // sits behind More so the
   // bar has room for the usage ring and stays comfortable for thumbs.
-  const mobileOverflow = focused ? [FOCUSED_AUTOMATIONS] : [GUIDE, ...configuredItems];
+  const mobileOverflow = focused ? [FOCUSED_AUTOMATIONS] : [...calls, GUIDE, ...configuredItems];
   const renderItem = (it: Item, desktop = false) => {
     const active = it.key === current;
     const Icon = it.icon;
