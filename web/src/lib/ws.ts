@@ -44,7 +44,7 @@ export interface SubscriptionHandlers {
 export type GlobalFrameKind = 'usage_updated';
 
 export interface ServerFrame {
-  kind: 'history' | 'history_record' | 'history_error' | 'snapshot' | 'presence' | 'event' | 'status' | 'queue' | 'wakeups' | 'error' | 'pong' | GlobalFrameKind;
+  kind: 'history' | 'history_record' | 'history_error' | 'snapshot' | 'presence' | 'event' | 'status' | 'queue' | 'wakeups' | 'error' | 'pong' | 'stage_updated' | GlobalFrameKind;
   conversationId?: string;
   events?: ConversationEvent[];
   history?:HistoryWindow;
@@ -78,12 +78,13 @@ export function deliverServerFrame(frame: ServerFrame, handlers: SubscriptionHan
   else if (frame.kind === 'error' && frame.message) handlers.onError?.(frame.message);
 }
 
-class WsBus {
+export class WsBus {
   history(conversationId:string,token:string,before:number){this.send({kind:'history',conversationId,token,before});}
   historyRecord(conversationId:string,token:string,index:number,offset=0){this.send({kind:'history_record',conversationId,token,index,offset});}
   private socket: WebSocket | null = null;
   private subs = new Map<string, Set<SubscriptionHandlers>>();
   private globalHandlers = new Set<(kind: GlobalFrameKind) => void>();
+  private stageHandlers = new Set<() => void>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -134,6 +135,37 @@ class WsBus {
     };
   }
 
+  /**
+   * Nick's live stage: unlike subscribeGlobal this opens the socket and keeps it
+   * open with no chat subscribed. The handler runs on every 'stage_updated' frame
+   * and on every (re)connect, because frames sent while it was down are lost.
+   */
+  subscribeStage(handler: () => void): () => void {
+    this.stageHandlers.add(handler);
+    this.ensureStarted();
+    if (!this.socket) {
+      this.reconnectAttempt = 0;
+      this.open();
+    }
+    return () => {
+      this.stageHandlers.delete(handler);
+      if (this.stageHandlers.size === 0 && this.subs.size === 0 && this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+    };
+  }
+
+  private notifyStage(): void {
+    for (const handler of this.stageHandlers) {
+      try {
+        handler();
+      } catch {
+        /* handler's problem */
+      }
+    }
+  }
+
   private ensureStarted(): void {
     if (this.started) return;
     this.started = true;
@@ -176,6 +208,7 @@ class WsBus {
       this.pingTimer = setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) this.send({ kind: 'ping' });
       }, PING_INTERVAL_MS);
+      this.notifyStage();
     });
 
     ws.addEventListener('message', (ev) => {
@@ -194,6 +227,10 @@ class WsBus {
             /* handler's problem */
           }
         }
+        return;
+      }
+      if (frame.kind === 'stage_updated') {
+        this.notifyStage();
         return;
       }
       if (!frame.conversationId) return;
@@ -233,7 +270,7 @@ class WsBus {
   }
 
   private scheduleReconnect(): void {
-    if (this.reconnectTimer || this.subs.size === 0) return;
+    if (this.reconnectTimer || (this.subs.size === 0 && this.stageHandlers.size === 0)) return;
     const delay = RECONNECT_BACKOFF_MS[Math.min(this.reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1)]!;
     this.reconnectAttempt += 1;
     this.reconnectTimer = setTimeout(() => {
