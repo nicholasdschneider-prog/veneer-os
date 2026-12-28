@@ -45,3 +45,14 @@ The inbox scan no longer archives mail, clears sign-in notices or raises urgent 
 ## Final steps once 1 to 4 have owners
 
 Turn off the two remaining routines, repoint the references above, move or close the open cards, transfer or close the huddle, turn off Archer's calls, revoke the chief of staff designation, deactivate the registration and archive the chat. Keep the project folder and records.
+
+# Update, Dec 28, 2026 (Nick's approval via James, turn 3)
+
+- All four Archer routines are off. No pending wake-ups.
+- MP Health SBN health check (d379d8f0) reports to James with report_to_james; no real alert has fired yet.
+- Policy reviews are Piper's tasks: 4fa61735 (Google Cloud, Jan 1), 5ca50f32 (Shopify, Jan 1), 0ed8282a (Workspace API), fe31bc62 (Intuit policy), 08d29257 (Intuit timeout). Huddle 47cd6eab is closed.
+- Railway billing review belongs to James; card 76eae8fb is recorded as blocked/handed over, with no review done by Archer.
+- Clara, Tess and Piper instructions now send vendor notices to Piper.
+- Dec 9 help@ task (67ab5c88) that was holding Tess's screens is done; the bots had been passing the chat id instead of the task id.
+- Archer's chat and all lanes are archived and the chief of staff designation is revoked. Registration, calls and notification settings needed James or Nick; see the thread for the final state.
+- Vendor mail in nicholasdschneider@gmail.com, nick@mphealth.net and nick@yaxo.ai is no longer screened by a Veneer bot.
