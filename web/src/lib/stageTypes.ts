@@ -34,6 +34,7 @@ export interface StageBrief {
   auto_load_from_thread: boolean;
   updated_at: string;
 }
+export type StageLayout = 'auto' | 'bullets' | 'side-by-side' | 'image' | 'quote' | 'table';
 /** A focused card: only what James sent for it, nothing from the thread. */
 export interface StageFocus {
   thread_id: string;
@@ -42,7 +43,9 @@ export interface StageFocus {
   section_label: string | null;
   status: string | null;
   open_decision: string | null;
-  /** Markdown. */
+  layout?: StageLayout;
+  table?: StageTable | null;
+  /** Presentation markdown, including normalized HTML. */
   body: string | null;
   images: StageImage[];
   updated_at: string;
@@ -53,8 +56,8 @@ export interface StageView {
   revision: number;
   updated_at: string | null;
   live_activity: { text: string; at: string } | null;
-  /** Null until James puts a project up, and while a focused card is up. */
-  brief: StageBrief | null;
+  /** Always null on the stage. Full research has a separate endpoint. */
+  brief: null;
   /** Set while a focused card is up: it is then everything the page gets. */
   focus: StageFocus | null;
 }
@@ -62,4 +65,3 @@ export interface BriefView { ok: true; brief: StageBrief }
 
 /** WebSocket frame on /ws, sent to the owner's sockets only. It carries no content; the page reads GET /api/stage again. */
 export interface StageFrame { kind: 'stage_updated'; revision: number; thread_id: string | null }
-

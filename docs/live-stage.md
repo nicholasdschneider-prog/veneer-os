@@ -1,7 +1,6 @@
 # Nick's Personal Live Stage
 
-One big-screen page that shows the project James and Nick are talking about: status, open decision, pictures,
-supplier table, open items and the spec. James puts a project up with one call and the open page updates by itself.
+The TV shows a presentation composed by James. Project research stays on the separate brief page.
 It is separate from the Live Call HUD. Code: `server/src/stage/`, contract `contract.ts` (mirrored in
 `web/src/lib/stageTypes.ts`), migration `0215_james_stage.sql`, tests `server/test/liveStage.test.ts`.
 
@@ -16,7 +15,7 @@ Both are for the owner's login only and have no navigation (`web/src/screens/Liv
 
 | Route | Who | Effect |
 |---|---|---|
-| `POST /api/james/stage` | James (bearer key) | put a project up, or change what it shows; returns the stage, documents by name only |
+| `POST /api/james/stage` | James (bearer key) | put up or change a presentation and return the stage |
 | `GET /api/james/stage` | James | what the stage shows |
 | `GET /api/james/brief/:thread_id` | James | one thread's brief, on the stage or not |
 | `GET /api/stage` | Nick, signed in | `StageView` |
@@ -24,38 +23,56 @@ Both are for the owner's login only and have no navigation (`web/src/screens/Liv
 | `GET /api/stage/asset/:thread_id?path=&from=` | Nick | one picture; `from` is the document it is relative to |
 
 `/ws` sends the owner's sockets `{kind: 'stage_updated', revision, thread_id}`. It carries no content; the page reads
-`GET /api/stage` again. It is sent after every update, and when the thread on the stage finishes a turn while
-`auto_load_from_thread` is on. The second case does not raise `revision`, so reload on the frame, not on a new number.
+`GET /api/stage` again. Every write increments the revision. The page also checks on visibility changes and every 30 seconds.
+Repeating a read keeps the current page. A new revision opens on page one.
 
-## How an update works
+## Compose a screen
 
-- `thread_id` (full id or unique prefix of 8+ characters) is needed the first time and to switch projects. Without it
-  the update applies to the project on the stage.
-- Omitted field: keeps its value. `null`: forgets what James set, so the thread's own data shows again. Empty string or
-  list: shows nothing there. An empty `title` shows the chat title. An empty `spec_markdown` removes only the Spec tab.
-- What James set is saved per thread (`stage_briefs`), so a project comes back as he left it. `live_activity` belongs
-  to the screen (`stage_state`): it clears on a switch unless the same call sends it.
-- `revision` rises on every update.
-- A `table` row is a list in column order or an object keyed by column. Short rows are padded; a row that is too long or
-  names an unknown column is 400.
+POST to `/api/james/stage`. Send the thread ID or a unique prefix of at least eight characters the first time
+and to switch projects. Omit it to change the current screen. Send a nonempty title to start fresh, including
+clearing activity. Without a title, omitted fields keep their values and null or empty fields clear them.
+Activity also clears when you switch projects.
 
-## Focused card
+```json
+{
+  "thread_id": "3c2e2c85",
+  "title": "Docked vacuum",
+  "open_decision": "Nick Rost wants pricing on both.",
+  "layout": "side-by-side",
+  "body": "Cordless in a dock\n---\nBuilt into a cabinet, like Intervac",
+  "status": "Lot check-in already covers theft."
+}
+```
 
-For a client in the room: the screen shows only what James sent, in the largest type that fits. `StageView.focus` is set
-and `brief` is null, so nothing from the thread reaches the browser: no table, catches, documents, workspace, chat title
-or supplier names. The thread, its files and its cards are not even read. `#/brief/<thread_id>` stays the full page.
+- Use `body` for Markdown or `html` for an HTML fragment (also `body` with `format: "html"`). Each takes
+  up to 20,000 characters. Choose one. Markdown supports headings, lists, emphasis, quotes, paragraphs,
+  horizontal rules and pipe tables. Use a standalone `---` with blank lines around it for a page break.
+- HTML is parsed on the server into inert presentation text. Use headings, paragraphs, lists, emphasis,
+  blockquotes, breaks and simple tables. Attributes, actions, styles and embedded resources are discarded.
+  The TV renders only fixed React elements and text. Supply pictures separately in `images`.
+- `layout` defaults to `auto`. Use `bullets` for one point per line, `quote` for a quotation,
+  `side-by-side` for two short options separated by a line containing `---` (or two lines),
+  `image` to lead with pictures, and `table` for an explicit table. The table field or Markdown table
+  supplies its own structure. Use at most five short columns for a grid. Long cells or wide rows become
+  labeled lines. Short array rows are padded. Unknown keys and excess cells return 400.
+- `open_decision` leads the body and `status` follows it (1,000 characters each). Use `section_label` for
+  a short topic or progress indicator (60 characters). Each picture gets a screen with its caption and price.
+- Text fits the available space. Longer content continues on additional pages. Tap the arrows or use
+  left/right, Page Up/Down or Space. No automatic advance. The first click or ordinary key requests
+  fullscreen where supported. After Esc, press F. Reduced motion disables the transition.
 
-- **Fields:** `title`, `section_label` ("2 of 6", 60 characters), `status` (1,000), `open_decision` (1,000), `body`
-  (markdown, 20,000), `images`, plus `live_activity`.
-- **What makes a card:** `body` or `section_label`; or `title` or `open_decision` together with `images: []`; or
-  `view: "focus"`. While a card is up, any of its fields keeps the screen focused, also for another thread.
-- **What brings the full page back:** a `thread_id` alone, `view: "full"`, or a `table`, `catches` or `spec_markdown` with
-  content. Empty ones are ignored on a card. Mixing card-only fields with full-page ones is 400.
-- A call with a `title` starts a new card and nothing of the last one stays. A call without one changes the card that is
-  up; `null` or an empty value removes a field.
-- It is saved as `focus` inside `stage_briefs.brief_json`, apart from the full page's fields.
-- About 2,000 characters fit a 1920x1080 screen, in two columns when long; more than that scrolls.
-- On `#/stage` the first click or key press goes full screen (browsers allow it only then). After Esc, F brings it back.
+## Privacy and saved projects
+
+`brief` is always null on the stage. Only the presentation in `focus` and explicit activity reach the TV.
+A thread ID alone resumes the saved presentation or shows the waiting screen. Legacy records without a
+presentation can supply only the title, status and decision James entered. No inferred fields, old tables,
+documents, workspace, supplier research or conversation text are included. Only send audience-safe text,
+pictures and tables. Saved presentations live in `stage_briefs.brief_json.focus` with no migration.
+
+The full page remains at `#/brief/<thread_id>`. Legacy `view: "full"` also writes the project fields,
+as does sending `catches` or `spec_markdown`. These never open the research page on the TV.
+Keep those writes separate from presentation body, layout and section label. The optional
+`auto_load_from_thread` setting applies only to the brief.
 
 ## What the thread provides
 
@@ -94,7 +111,9 @@ not a source: it never lists markdown files.
 {
   thread_id?: string, title?: string | null, status?: string | null, open_decision?: string | null,
   live_activity?: string | null,
-  view?: 'focus' | 'full', body?: string | null, section_label?: string | null,   // focused card
+  view?: 'focus' | 'full', body?: string | null, section_label?: string | null,
+  html?: string | null, format?: 'markdown' | 'html',
+  layout?: 'auto' | 'bullets' | 'side-by-side' | 'image' | 'quote' | 'table' | null,
   images?: { url: string, caption?: string | null, supplier?: string | null, price?: string | null }[] | null,  // 60
   table?: { columns: string[], rows: (cell[] | Record<string, cell>)[] } | null,                                // 12 x 100
   catches?: string[] | null,        // 40, inline markdown

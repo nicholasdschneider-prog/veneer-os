@@ -88,6 +88,10 @@ describe('reading the stage', () => {
     answers({ error: 'Not found' }, 404);
     expect(await loadStage('gone')).toEqual({ kind: 'missing' });
   });
+  it('never imports a full research page into the live presentation', async () => {
+    answers({ ok: true, brief, revision: 2 });
+    expect(await loadStage(null)).toMatchObject({ kind: 'view', content: { brief: null, focus: null } });
+  });
   it('reads both views and corrects a wrong screen clock', async () => {
     const fetch = answers({ ok: true, revision: 3, updated_at: null, live_activity: null, brief: null }, 200, { date: new Date(Date.now() + 3_600_000).toUTCString() });
     const stage = await loadStage(null);

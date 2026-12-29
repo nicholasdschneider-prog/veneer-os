@@ -91,9 +91,7 @@ export function createJamesStageRouter(service: StageService, files: FileAccess)
       throw new StageRefusal(400, 'invalid_body', `${field}: ${issue.message}`, field);
     }
     service.update(body.data);
-    const view = await service.view(reader);
-    // Names only: the reply is kept 30 days for Idempotency-Key, and documents are long. GET has the text.
-    return { ...view, brief: view.brief && { ...view.brief, documents: view.brief.documents.map(({ name, path }) => ({ name, path })) } };
+    return service.view(reader);
   }));
   router.get('/stage', handle(() => service.view(reader)));
   router.get('/brief/:id', handle(async (req) => {

@@ -107,15 +107,31 @@ describe('live stage', () => {
       expect((await stage()).revision).toBe(0);
     });
 
-    it('keeps what is omitted, returns null to the thread and shows nothing for empty', async () => {
+    it('keeps full brief changes separate and never substitutes thread data on the TV', async () => {
       say(A, '**Open items:**\n- Confirm the cord length');
-      const first = await post({ thread_id: A.slice(0, 8), title: 'Sweeper', status: 'Quoting', catches: ['Mine'], live_activity: 'Calling Haoda' });
-      expect(first).toMatchObject({ status: 200, body: { revision: 1, live_activity: { text: 'Calling Haoda' }, brief: { thread_id: A, title: 'Sweeper', status: 'Quoting', catches: ['Mine'], workspace: 'Shop', folder: 'Hemisphere', auto_load_from_thread: true } } });
-      expect((await post({ status: 'Ordered' })).body).toMatchObject({ revision: 2, live_activity: { text: 'Calling Haoda' }, brief: { title: 'Sweeper', status: 'Ordered', catches: ['Mine'] } });
-      expect((await post({ title: null, status: null, catches: null })).body.brief).toMatchObject({ title: 'Portable sweeper', status: 'Open', catches: ['Confirm the cord length'] });
-      expect((await post({ title: '', status: '', catches: [], live_activity: '' })).body).toMatchObject({ live_activity: null, brief: { title: 'Portable sweeper', status: null, catches: [] } });
-      expect((await post({ status: null, catches: null, auto_load_from_thread: false })).body.brief).toMatchObject({ title: 'Portable sweeper', workspace: 'Shop', status: null, catches: [], table: null, images: [], documents: [] });
-      expect((await post({ title: 'Kept off' })).body.brief.auto_load_from_thread).toBe(false);
+      const full = async (fields: object) => {
+        const result = await post({ thread_id: A.slice(0, 8), view: 'full', ...fields });
+        expect(result.body.brief).toBeNull();
+        return (await get(`/brief/${A}`)).body.brief;
+      };
+      expect(await full({ title: 'Sweeper', status: 'Quoting', catches: ['Mine'] })).toMatchObject({ title: 'Sweeper', catches: ['Mine'], workspace: 'Shop', folder: 'Hemisphere', auto_load_from_thread: true });
+      expect(await full({ status: 'Ordered' })).toMatchObject({ title: 'Sweeper', status: 'Ordered', catches: ['Mine'] });
+      expect(await full({ title: null, status: null, catches: null })).toMatchObject({ title: 'Portable sweeper', status: 'Open', catches: ['Confirm the cord length'] });
+      expect(await full({ title: '', status: '', catches: [] })).toMatchObject({ title: 'Portable sweeper', status: null, catches: [] });
+      expect(await full({ status: null, catches: null, auto_load_from_thread: false })).toMatchObject({ title: 'Portable sweeper', workspace: 'Shop', status: null, catches: [], table: null, images: [], documents: [] });
+      expect((await full({ title: 'Kept off' })).auto_load_from_thread).toBe(false);
+    });
+
+    it('reduces HTML to inert presentation text before saving it', async () => {
+      const html = '<style>@import "bad"</style><form>bad</form><script>bad</script><iframe>bad</iframe><svg>bad</svg><h2 onclick="bad()">Options</h2><ul><li><b>Dock</b></li><li>Built-in</li></ul><img src="/api/me"><p>' + 'words '.repeat(900) + '</p>';
+      const sent = await post({ thread_id: A, html, layout: 'side-by-side' });
+      expect(sent.body.focus.body).toContain('## Options');
+      expect(sent.body.focus.body).toContain('- **Dock**');
+      expect(sent.body.focus.body.length).toBeGreaterThan(5000);
+      expect(JSON.stringify(await make().view())).not.toMatch(/bad|<|onclick|api\/me/);
+      expect((await post({ format: 'html', body: '<blockquote>Price both</blockquote>' })).body.focus.body).toBe('> Price both');
+      expect((await post({ body: 'x', html })).status).toBe(400);
+      expect((await post({ layout: 'invalid' })).status).toBe(400);
     });
 
     describe('focused card', () => {
@@ -128,7 +144,7 @@ describe('live stage', () => {
 
       it('shows only what James sent, on every read', async () => {
         secret();
-        expect(JSON.stringify((await post({ thread_id: A })).body)).toContain('Haoda');
+        expect((await post({ thread_id: A })).body).toMatchObject({ focus: null, brief: null });
         const sent = await post({ thread_id: A, ...card });
         const focus = { thread_id: A, title: 'Pick one', section_label: null, status: 'Quoting', open_decision: 'Which one?', body: null, images: [] };
         expect(sent.body).toMatchObject({ brief: null, focus });
@@ -136,9 +152,9 @@ describe('live stage', () => {
           expect(view).toMatchObject({ brief: null, live_activity: null, focus });
           expect(JSON.stringify(view)).not.toMatch(/Haoda|Hemisphere|Shop|Portable|spec/i);
         }
-        // The project's own page is unchanged, and a thread_id alone brings it back.
+        // The project's own page is unchanged, and a thread_id alone resumes the safe presentation.
         expect((await get(`/brief/${A}`)).body.brief).toMatchObject({ title: 'Portable sweeper', workspace: 'Shop', table: { rows: [['Haoda', '$49', '500']] } });
-        expect((await post({ thread_id: A })).body).toMatchObject({ focus: null, brief: { title: 'Portable sweeper', table: { rows: [['Haoda', '$49', '500']] } } });
+        expect((await post({ thread_id: A })).body).toMatchObject({ focus, brief: null });
       });
 
       it('takes a long body, a label and a long status', async () => {
@@ -155,13 +171,13 @@ describe('live stage', () => {
         expect((await post({ title: 'Next', body: 'Second' })).body).toMatchObject({ live_activity: null, focus: { title: 'Next', status: null, open_decision: null, body: 'Second' } });
       });
 
-      it('stays focused on another thread, and leaves it only for the page or its panels', async () => {
+      it('stays focused on another thread, even for explicit tables and legacy full updates', async () => {
         await post({ thread_id: A, ...card });
         expect((await post({ thread_id: B, title: 'Other' })).body).toMatchObject({ brief: null, focus: { thread_id: B, title: 'Other', status: null } });
         expect((await post({ thread_id: B, title: 'Other', images: [], table: { columns: ['A'], rows: [] }, catches: [], spec_markdown: '' })).body.focus).toMatchObject({ title: 'Other' });
-        expect((await post({ table: { columns: ['A'], rows: [['1']] } })).body).toMatchObject({ focus: null, brief: { thread_id: B, title: 'Wide work', table: { rows: [['1']] } } });
+        expect((await post({ table: { columns: ['A'], rows: [['1']] } })).body).toMatchObject({ brief: null, focus: { thread_id: B, title: 'Other', table: { rows: [['1']] } } });
         expect((await post({ view: 'focus', title: 'Again' })).body.focus.title).toBe('Again');
-        expect((await post({ view: 'full', title: 'Page' })).body).toMatchObject({ focus: null, brief: { title: 'Page' } });
+        expect((await post({ view: 'full', title: 'Page' })).body).toMatchObject({ brief: null, focus: { title: 'Page' } });
       });
 
       it('refuses what it cannot show', async () => {
@@ -183,11 +199,11 @@ describe('live stage', () => {
 
     it('brings a saved brief back on a switch, clears the activity, and survives a restart', async () => {
       await post({ thread_id: A, title: 'First', live_activity: 'Busy' });
-      expect((await post({ thread_id: B, title: 'Second' })).body).toMatchObject({ live_activity: null, brief: { thread_id: B, title: 'Second' } });
+      expect((await post({ thread_id: B, title: 'Second' })).body).toMatchObject({ live_activity: null, focus: { thread_id: B, title: 'Second' } });
       const back = await post({ thread_id: A, status: 'Again' });
-      expect(back.body).toMatchObject({ revision: 3, brief: { title: 'First', status: 'Again' } });
+      expect(back.body).toMatchObject({ revision: 3, focus: { title: 'First', status: 'Again' } });
       expect(await make().view()).toEqual(await stage());
-      expect((await get(`/brief/${B}`)).body.brief.title).toBe('Second');
+      expect((await get(`/brief/${B}`)).body.brief.title).toBe('Wide work');
       db.prepare('DELETE FROM conversations WHERE id=?').run(A);
       expect(await stage()).toMatchObject({ revision: 3, brief: null });
       expect((await post({ title: 'x' })).body.error).toBe('thread_id_required');
@@ -195,7 +211,7 @@ describe('live stage', () => {
 
     it('turns table rows into cells and names a bad field', async () => {
       const ok = await post({ thread_id: A, table: { columns: ['Supplier', 'FOB', 'Sample'], rows: [['Haoda', 49.5], { FOB: '$44', Supplier: 'King', Sample: null }, [null, true, 'x']] } });
-      expect(ok.body.brief.table.rows).toEqual([['Haoda', '49.5', ''], ['King', '$44', ''], ['', 'true', 'x']]);
+      expect(ok.body.focus.table.rows).toEqual([['Haoda', '49.5', ''], ['King', '$44', ''], ['', 'true', 'x']]);
       for (const [body, field] of [
         [{ table: { columns: ['A'], rows: [['1'], ['1', '2']] } }, 'table.rows.1'], [{ table: { columns: ['A'], rows: [{ B: 1 }] } }, 'table.rows.0'],
         [{ images: [{ caption: 'no url' }] }, 'images.0.url'], [{ titel: 'x' }, 'titel'], [{ catches: 'x' }, 'catches'],
@@ -235,10 +251,12 @@ describe('live stage', () => {
     expect(db.prepare('SELECT count(*) n FROM stage_briefs').get()).toEqual({ n: 0 });
 
     const sent = await post({ thread_id: A, spec_markdown: '# Mine\n\n![](out/other-project.png)' });
-    expect(sent.body.brief.documents.map((d: any) => [d.name, d.path === null])).toEqual([['Spec', true], ['Oem spec', false], ['Factory shortlist', false], ['Loose', false]]);
-    expect(sent.body.brief.images[0].url).toBe('out/other-project.png');
+    expect(sent.body.brief).toBeNull();
+    const project = (await get(`/brief/${A}`)).body.brief;
+    expect(project.documents.map((d: any) => [d.name, d.path === null])).toEqual([['Spec', true], ['Oem spec', false], ['Factory shortlist', false], ['Loose', false]]);
+    expect(project.images[0].url).toBe('out/other-project.png');
     fs.writeFileSync(path.join(root, 'out/loose.md'), '# Loose, edited');
-    expect((await stage()).brief!.documents.at(-1)!.markdown).toBe('# Loose, edited');
+    expect((await get(`/brief/${A}`)).body.brief.documents.at(-1)!.markdown).toBe('# Loose, edited');
   });
 
   it('falls back to indexed replies, ignoring masked paths', async () => {
@@ -300,16 +318,15 @@ describe('live stage', () => {
       say(A, 'See out/s/notes.md and out/s/plan.md');
       const sent = await post({ thread_id: A });
       expect(JSON.stringify(sent.body)).not.toMatch(/Hidden|password|very-private/);
-      expect(sent.body.brief).toMatchObject({ table: null, catches: [], documents: [{ name: 'Plan' }], images: [{ url: 'out/s/ok.png' }] });
-      const read = (await james('/stage')).body;
-      // The reply to a POST lists documents by name; reading returns their text.
+      expect(sent.body.brief).toBeNull();
+      const read = (await james(`/brief/${A}`)).body;
+      expect(read.brief).toMatchObject({ table: null, catches: [], documents: [{ name: 'Plan' }], images: [{ url: 'out/s/ok.png' }] });
       expect(read.brief.documents[0].markdown).toBeTruthy();
-      expect({ ...read, brief: { ...read.brief, documents: read.brief.documents.map(({ name, path }: any) => ({ name, path })) } }).toEqual(sent.body);
-      expect((await james(`/brief/${A}`)).body.brief).toEqual(read.brief);
-      expect((await stage()).brief).toMatchObject({ table: { rows: [['Hidden Co', '1']] }, catches: ['Hidden risk'], documents: [{ name: 'Notes' }, { name: 'Plan' }] });
-      expect((await stage()).brief!.images).toHaveLength(2);
+      const owner = (await get(`/brief/${A}`)).body;
+      expect(owner.brief).toMatchObject({ table: { rows: [['Hidden Co', '1']] }, catches: ['Hidden risk'], documents: [{ name: 'Notes' }, { name: 'Plan' }] });
+      expect(owner.brief.images).toHaveLength(2);
       const own = await post({ images: [{ url: path.join(tmp, 'home/.ssh/key.png') }, { url: 'out/s/password list.png' }, { url: 'out/s/ok.png', price: '$5' }] });
-      expect(own.body.brief.images.map((i: any) => i.url)).toEqual(['out/s/ok.png']);
+      expect(own.body.focus.images.map((i: any) => i.url)).toEqual(['out/s/ok.png']);
     });
   });
 
@@ -320,8 +337,8 @@ describe('live stage', () => {
       { url: abs }, { url: 'out/x/front view.png' }, { url: 'out/x/missing.png' },
     ] });
     const src = `/api/stage/asset/${A}?path=${encodeURIComponent('out/x/front view.png')}`;
-    expect(body.brief.images.map((i: any) => i.src)).toEqual(['https://maker.example/a.png', null, null, null, src, src, null]);
-    expect(body.brief.images[0]).toMatchObject({ supplier: 'Haoda', price: '$49', caption: null });
+    expect(body.focus.images.map((i: any) => i.src)).toEqual(['https://maker.example/a.png', null, null, null, src, src, null]);
+    expect(body.focus.images[0]).toMatchObject({ supplier: 'Haoda', price: '$49', caption: null });
   });
 
   describe('picture files', () => {
@@ -423,12 +440,12 @@ describe('live stage', () => {
       emitStageChange(3, A);
       expect(await owner.settled()).toEqual([]);
     });
-    it('follow a finished turn of the thread on the stage while it loads by itself', async () => {
+    it('ignore unrelated thread activity during a presentation', async () => {
       const owner = await connect('u1@test.invalid');
       const done = (id: string) => bus.emit('event', id, { type: 'turn_done', turnId: 't', status: 'completed' });
       await post({ thread_id: A }); await owner.settled();
       done(B); done(A);
-      expect(await owner.settled()).toEqual([{ kind: 'stage_updated', revision: 1, thread_id: A }]);
+      expect(await owner.settled()).toEqual([]);
       await post({ auto_load_from_thread: false }); await owner.settled();
       done(A);
       expect(await owner.settled()).toEqual([]);

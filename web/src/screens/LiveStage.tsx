@@ -21,7 +21,7 @@ export function StageScreen({ stage, onStage, working, nowMs }: { stage: StageSt
   if (status === 'loading') return null;
   if (status === 'forbidden') return <Message title="Only for the owner" detail="Sign in with the owner’s login to see this page." />;
   if (status === 'missing') return <Message title="Project not found" detail="It may have been deleted, or the link is wrong." />;
-  if (content?.focus) return <FocusView focus={content.focus} activity={content.liveActivity} reconnecting={reconnecting} />;
+  if (content?.focus) return <FocusView key={content.revision} focus={content.focus} activity={content.liveActivity} reconnecting={reconnecting} />;
   if (!content?.brief) {
     if (!onStage) return <Message title="Opening the project" detail="This screen keeps trying. The project appears by itself." />;
     return <Message title="Nothing on the stage" detail={`James puts a project up here. It appears by itself.${reconnecting ? ' Reconnecting.' : ''}`} />;

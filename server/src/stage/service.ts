@@ -7,7 +7,7 @@ import { resolveThreadId } from '../jamesLink/registry.js';
 import type { BriefView, StageBrief, StageDocument, StageFocus, StageImage, StageUpdate, StageView } from './contract.js';
 import { DOCUMENT, IMAGE, locate, openChecked, stagePlace, type Relocated, type StageFile, type StagePlace } from './files.js';
 import { bestTable, documentLinks, parseMarkdown, type Parsed } from './parse.js';
-import { createStageStore, type StoredBrief } from './store.js';
+import { createStageStore, hasPresentation, presentation, type StoredBrief } from './store.js';
 
 /**
  * Builds what the screen shows. James's own fields win; gaps are read from the
@@ -227,8 +227,9 @@ export function createStageService(deps: StageDeps) {
   /** Reads nothing from the thread, its files or its cards: only what James sent for the card. */
   async function composeFocus(id: string, reader?: StageReader): Promise<StageFocus | null> {
     const saved = store.brief(id);
-    const focus = saved?.stored.focus;
-    if (!focus) return null;
+    if (!saved) return null;
+    const focus = presentation(saved.stored);
+    if (!hasPresentation(focus)) return null;
     const place = focus.images?.length ? await placeOf(conversation(id)?.project_id ?? null) : null;
     return {
       thread_id: id,
@@ -236,6 +237,8 @@ export function createStageService(deps: StageDeps) {
       section_label: focus.section_label ?? null,
       status: focus.status ?? null,
       open_decision: focus.open_decision ?? null,
+      layout: focus.layout ?? 'auto',
+      table: focus.table ?? null,
       body: focus.body ?? null,
       images: focus.images ? await jamesImages(id, place, focus.images, reader) : [],
       updated_at: iso(saved.updatedMs),
@@ -253,7 +256,7 @@ export function createStageService(deps: StageDeps) {
         revision: state?.revision ?? 0,
         updated_at: state ? iso(state.updated_ms) : null,
         live_activity: id && state?.live_activity ? { text: state.live_activity, at: iso(state.live_activity_ms ?? state.updated_ms) } : null,
-        brief: id && !focus ? await compose(id, reader) : null,
+        brief: null,
         focus,
       };
     },

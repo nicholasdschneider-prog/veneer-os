@@ -1,4 +1,4 @@
-import type { BriefView, StageBrief, StageDocument, StageFocus, StageImage, StageView } from './stageTypes';
+import type { StageBrief, StageDocument, StageFocus, StageImage, StageView } from './stageTypes';
 
 /* ── Routes ── */
 
@@ -41,7 +41,7 @@ export async function loadStage(threadId: string | null): Promise<StageAnswer> {
   try {
     const res = await fetch(threadId === null ? '/api/stage' : `/api/stage/brief/${encodeURIComponent(threadId)}`, { cache: 'no-store', signal: AbortSignal.timeout(TIMEOUT_MS) });
     // The app's own answers are JSON. HTML is an older server's app page, a proxy error or a sign-in page.
-    const data = (await res.json().catch(() => null)) as Partial<StageView & BriefView> | null;
+    const data = (await res.json().catch(() => null)) as Partial<Omit<StageView, 'brief'> & { brief: StageBrief | null }> | null;
     if (!data || typeof data !== 'object') return { kind: 'waiting' };
     if (res.status === 403) return { kind: 'forbidden' };
     if (res.status === 404 && threadId !== null) return { kind: 'missing' };
@@ -50,7 +50,7 @@ export async function loadStage(threadId: string | null): Promise<StageAnswer> {
       kind: 'view',
       offsetMs: clockOffset(res.headers.get('date')),
       content: threadId === null
-        ? { brief: data.brief, focus: data.focus ?? null, liveActivity: data.live_activity ?? null, updatedAt: data.updated_at ?? null, revision: data.revision ?? null }
+        ? { brief: null, focus: data.focus ?? null, liveActivity: data.live_activity ?? null, updatedAt: data.updated_at ?? null, revision: data.revision ?? null }
         : { brief: data.brief, focus: null, liveActivity: null, updatedAt: data.brief?.updated_at ?? null, revision: null },
     };
   } catch {

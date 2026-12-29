@@ -36,6 +36,7 @@ export interface StageBrief {
   auto_load_from_thread: boolean;
   updated_at: string;
 }
+export type StageLayout = 'auto' | 'bullets' | 'side-by-side' | 'image' | 'quote' | 'table';
 /** A focused card: only what James sent for it, nothing from the thread. */
 export interface StageFocus {
   thread_id: string;
@@ -44,7 +45,9 @@ export interface StageFocus {
   section_label: string | null;
   status: string | null;
   open_decision: string | null;
-  /** Markdown. */
+  layout?: StageLayout;
+  table?: StageTable | null;
+  /** Presentation markdown, including normalized HTML. */
   body: string | null;
   images: StageImage[];
   updated_at: string;
@@ -55,8 +58,8 @@ export interface StageView {
   revision: number;
   updated_at: string | null;
   live_activity: { text: string; at: string } | null;
-  /** Null until James puts a project up, and while a focused card is up. */
-  brief: StageBrief | null;
+  /** Always null on the stage. Full research has a separate endpoint. */
+  brief: null;
   /** Set while a focused card is up: it is then everything the page gets. */
   focus: StageFocus | null;
 }
@@ -69,7 +72,7 @@ const text = (max: number) => z.string().trim().max(max);
 const optionalText = (max: number) => text(max).nullable().optional();
 const cell = z.union([z.string().max(2_000), z.number(), z.boolean(), z.null()]);
 
-/** POST /api/james/stage. An omitted field keeps its value; null returns it to what the thread itself provides. */
+/** POST /api/james/stage. An omitted field keeps its value; null clears a presentation field. */
 export const StageUpdateBody = z.object({
   /** Required the first time and to switch projects; omitted, the update applies to the project on the stage. */
   thread_id: z.string().trim().min(8).max(100).optional(),
@@ -77,9 +80,11 @@ export const StageUpdateBody = z.object({
   status: optionalText(1_000),
   open_decision: optionalText(1_000),
   live_activity: optionalText(300),
-  /** 'focus' shows only this card; 'full' shows the project page. Omitted, the fields decide (store.ts). */
+  /** full also writes project brief fields. The TV always gets a presentation. */
   view: z.enum(['focus', 'full']).optional(),
-  /** Focused card only: markdown text, and its place in a series. */
+  layout: z.enum(['auto', 'bullets', 'side-by-side', 'image', 'quote', 'table']).nullable().optional(),
+  format: z.enum(['markdown', 'html']).optional(),
+  html: optionalText(20_000),
   body: optionalText(20_000),
   section_label: optionalText(60),
   images: z.array(z.object({

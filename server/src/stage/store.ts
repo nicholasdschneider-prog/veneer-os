@@ -1,10 +1,11 @@
 import type Database from 'better-sqlite3';
-import type { StageTable, StageUpdate } from './contract.js';
+import { presentationText } from './html.js';
+import type { StageLayout, StageTable, StageUpdate } from './contract.js';
 import { emitStageChange } from './events.js';
 
 type StoredImage = { url: string; caption?: string | null; supplier?: string | null; price?: string | null };
 /** A focused card. Kept apart from the project page's own fields, so neither changes the other. */
-export interface StoredFocus { title?: string; section_label?: string; status?: string; open_decision?: string; body?: string; images?: StoredImage[] }
+export interface StoredFocus { layout?: StageLayout; table?: StageTable; title?: string; section_label?: string; status?: string; open_decision?: string; body?: string; images?: StoredImage[] }
 
 /** What James set for one thread. A missing key means "use what the thread provides". */
 export interface StoredBrief {
@@ -27,38 +28,48 @@ export class StageRefusal extends Error {
 
 const FIELDS = ['title', 'status', 'open_decision', 'images', 'table', 'catches', 'spec_markdown'] as const;
 
-const FOCUS_FIELDS = ['title', 'section_label', 'status', 'open_decision', 'body', 'images'] as const;
+const FOCUS_FIELDS = ['title', 'section_label', 'status', 'open_decision', 'body', 'images', 'layout'] as const;
 
-/**
- * Whether an update is for a focused card. `focused` is whether one is on the
- * screen now: then card text keeps it focused, also for another thread, so
- * supplier panels never appear by surprise. A thread_id alone is the full page.
- */
-function wantsFocus(body: StageUpdate, focused: boolean, sameThread: boolean): boolean {
-  const panels = Boolean(body.table?.rows.length || body.catches?.length || body.spec_markdown?.trim());
-  const cardOnly = Boolean(body.body || body.section_label);
-  const refuse = (why: string, field: string) => { throw new StageRefusal(400, 'invalid_body', `${field}: ${why}`, field); };
-  if (body.view === 'full' || (panels && body.view !== 'focus')) {
-    if (cardOnly) refuse('only a focused card shows this; leave out table, catches and spec_markdown, and do not send view "full"', body.body ? 'body' : 'section_label');
-    return false;
-  }
-  if (panels) refuse('a focused card does not show table, catches or spec_markdown; put them in body as markdown', body.table?.rows.length ? 'table' : body.catches?.length ? 'catches' : 'spec_markdown');
-  if (body.view === 'focus' || cardOnly) return true;
-  if ((body.title || body.open_decision) && body.images?.length === 0) return true;
-  if (!focused) return false;
-  return !body.thread_id || FOCUS_FIELDS.some((field) => body[field] !== undefined) || (sameThread && body.live_activity !== undefined);
+/** Preserve James's summary on upgrade, never the legacy comparison or research. */
+export function presentation(stored?: StoredBrief): StoredFocus {
+  return stored?.focus ?? { title: stored?.title, status: stored?.status, open_decision: stored?.open_decision };
 }
 
-/** A title starts a new card, so nothing of the last one stays; without one the card up now is changed. */
-function nextFocus(body: StageUpdate, current: StoredFocus | undefined): StoredFocus {
-  const next: Record<string, unknown> = body.title ? {} : { ...current };
+export function hasPresentation({ layout: _, ...fields }: StoredFocus): boolean {
+  return Object.values(fields).some(Boolean);
+}
+
+function prepare(body: StageUpdate): StageUpdate {
+  const refuse = (field: string, message: string) => { throw new StageRefusal(400, 'invalid_body', message, field); };
+  if (body.html !== undefined && body.body !== undefined) refuse('html', 'Send html or body, not both.');
+  if (body.view === 'focus' && (body.catches?.length || body.spec_markdown)) refuse(body.catches?.length ? 'catches' : 'spec_markdown', 'This belongs on the project brief.');
+  if (body.view === 'full' || body.catches?.length || body.spec_markdown) {
+    for (const key of ['body', 'html', 'section_label', 'layout'] as const) {
+      if (body[key]) refuse(key, 'Send the presentation separately from the project brief.');
+    }
+  }
+  const raw = body.html !== undefined ? body.html : body.body;
+  if (!raw || !(body.html || body.format === 'html' || /<\/?[a-z][^>]*>/i.test(raw))) return { ...body, body: raw };
+  const clean = presentationText(raw);
+  if (!clean) refuse('body', 'No presentable text remains. Send images separately.');
+  return { ...body, body: clean };
+}
+
+function nextFocus(body: StageUpdate, current: StoredFocus, table: StageTable | null | undefined): StoredFocus {
+  const next: StoredFocus = body.title ? {} : { ...current };
   for (const field of FOCUS_FIELDS) {
     const value = body[field];
     if (value === undefined) continue;
     if (value === null || value.length === 0) delete next[field];
-    else next[field] = value;
+    else Object.assign(next, { [field]: value });
   }
-  if (!Object.keys(next).length) throw new StageRefusal(400, 'invalid_body', 'A focused card needs at least one of title, status, open_decision, body, section_label or images.', 'view');
+  if (table !== undefined) {
+    if (table) next.table = table;
+    else delete next.table;
+  }
+  if (body.view === 'focus' && !hasPresentation(next)) {
+    throw new StageRefusal(400, 'invalid_body', 'Send presentation content.', 'view');
+  }
   return next;
 }
 
@@ -87,6 +98,7 @@ export function createStageStore(db: Database.Database, now: () => number = Date
 
   /** `resolve` turns the thread_id James sent into a chat id, or null when there is none. */
   function update(body: StageUpdate, resolve: (id: string) => string | null): string {
+    body = prepare(body);
     const table = body.table ? normalizeTable(body.table) : body.table;
     const saved = db.transaction(() => {
       const before = state();
@@ -96,18 +108,15 @@ export function createStageStore(db: Database.Database, now: () => number = Date
           ? new StageRefusal(404, 'thread_not_found', 'No thread has that id.')
           : new StageRefusal(400, 'thread_id_required', 'thread_id is required: no project is on the stage yet.', 'thread_id');
       }
-      const shown = before?.conversation_id ?? null;
       const stored = brief(id)?.stored;
-      const next: Record<string, unknown> = { ...(stored ?? { auto_load_from_thread: true }) };
-      const focus = wantsFocus(body, Boolean(shown && (shown === id ? stored : brief(shown)?.stored)?.focus), shown === id);
-      if (focus) next.focus = nextFocus(body, shown === id ? stored?.focus : undefined);
-      else {
-        delete next.focus;
+      const next: StoredBrief = { ...(stored ?? { auto_load_from_thread: true }) };
+      next.focus = nextFocus(body, presentation(stored), table);
+      if (body.view === 'full' || body.catches !== undefined || body.spec_markdown !== undefined) {
         const sent: Record<string, unknown> = { ...body, table };
         for (const field of FIELDS) {
           if (sent[field] === undefined) continue;
           if (sent[field] === null) delete next[field];
-          else next[field] = sent[field];
+          else Object.assign(next, { [field]: sent[field] });
         }
       }
       if (body.auto_load_from_thread !== undefined) next.auto_load_from_thread = body.auto_load_from_thread;
@@ -118,7 +127,7 @@ export function createStageStore(db: Database.Database, now: () => number = Date
       ).run(id, JSON.stringify(next), at, at);
       // What James is doing now belongs to the screen: it does not follow him to another project.
       // Nor to a new focused card, which shows only what came with it.
-      const newCard = focus && (Boolean(body.title) || !stored?.focus);
+      const newCard = Boolean(body.title);
       const keep = body.live_activity === undefined && before?.conversation_id === id && !newCard;
       const activity = keep ? before.live_activity : body.live_activity || null;
       const activityMs = keep ? before.live_activity_ms : activity ? at : null;
