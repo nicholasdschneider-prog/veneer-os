@@ -60,6 +60,18 @@ describe('a focused card', () => {
     expect(html).toContain('Foam or cork?');
     expect(html).not.toMatch(/<h1|Reflect|\$4\.10|Shoulder brace/);
   });
+  it('draws bold everywhere and never its stars', () => {
+    const html = screen(null, { focus: { ...focus, title: 'The **dock**', section_label: '**2** of 6', status: '**Next: **quotes', open_decision: '**A or\nB?**', body: '## **Both**\n\n| **A: Dock** | B |\n|---|---|\n| **Shark**-style. '.concat('Charges on the wall. '.repeat(8), ' | <b>Built</b> in |\n\n- **One** point\n\nStray ** stars') } });
+    expect(html).not.toContain('**');
+    for (const bold of ['dock', '2', 'Next:', 'A or<br/>B?', 'Both', 'A: Dock', 'Shark', 'Built', 'One']) expect(html).toMatch(new RegExp(`<strong[^>]*>${bold.replace('?', '\\?')}</strong>`));
+    expect(html).toContain('talk-row');
+  });
+  it('shows long options side by side, without a second label', () => {
+    const html = screen(null, { focus: { ...focus, layout: 'side-by-side', body: `**A: Dock**\n${'Easy to replace. '.repeat(15)}\n\n---\n\n**B: Built-in**\n- hose\n- motor` } });
+    expect(html).toContain('talk-pair');
+    expect(html).not.toMatch(/Option [AB]|\*\*/);
+    expect(html).toContain('• hose<br/>• motor');
+  });
   it('shows photos and activity only when they were sent', () => {
     const html = screen(null, { focus: { ...focus, images: [image(1)] }, liveActivity: { text: 'Calling Acme', at: '2026-12-28T11:57:00Z' } });
     expect(html).toContain('$1.40');

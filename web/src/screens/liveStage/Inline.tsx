@@ -39,7 +39,14 @@ function parse(text: string, inLink: boolean): ReactNode[] {
   return out;
 }
 
-/** One line of markdown as plain elements. HTML stays text, and only web links are links. */
-export function Inline({ text }: { text: string }) {
+/** Bold markers that match nothing are a typing slip; on a slide they are only noise. */
+function withoutStars(nodes: ReactNode[]): ReactNode[] {
+  return nodes.map((node) => (typeof node === 'string' ? node.replace(/\*{2,}/g, '') : node));
+}
+
+/** Markdown inside a line as plain elements. HTML stays text, and only web links are links; `plain` has no links at all. */
+export function Inline({ text, plain = false }: { text: string; plain?: boolean }) {
+  // "**Price: **" is not bold by the rules, but it is what was meant.
+  if (plain) return <>{withoutStars(parse(text.replace(/\*\*([^\S\n]*)((?:(?!\*\*)[\s\S])*?\S)([^\S\n]*)\*\*/g, '$1**$2**$3'), true))}</>;
   return <>{parse(text, false)}</>;
 }

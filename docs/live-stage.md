@@ -47,17 +47,21 @@ Activity also clears when you switch projects.
 - Use `body` for Markdown or `html` for an HTML fragment (also `body` with `format: "html"`). Each takes
   up to 20,000 characters. Choose one. Markdown supports headings, lists, emphasis, quotes, paragraphs,
   horizontal rules and pipe tables. Use a standalone `---` with blank lines around it for a page break.
+  Line breaks (also `<br>`), numbers and nested points are kept. Links show their words only.
 - HTML is parsed on the server into inert presentation text. Use headings, paragraphs, lists, emphasis,
   blockquotes, breaks and simple tables. Attributes, actions, styles and embedded resources are discarded.
   The TV renders only fixed React elements and text. Supply pictures separately in `images`.
 - `layout` defaults to `auto`. Use `bullets` for one point per line, `quote` for a quotation,
-  `side-by-side` for two short options separated by a line containing `---` (or two lines),
+  `side-by-side` for two options separated by a line containing `---` (or two lines; up to 900 characters each,
+  with bold and bullets),
   `image` to lead with pictures, and `table` for an explicit table. The table field or Markdown table
-  supplies its own structure. Use at most five short columns for a grid. Long cells or wide rows become
-  labeled lines. Short array rows are padded. Unknown keys and excess cells return 400.
+  supplies its own structure. Tables stay columns, also with sentences in the cells and with other text on
+  the slide. Only when the words of so many columns cannot stand side by side at the smallest size do rows become
+  a heading with labeled lines. Short array rows are padded. Unknown keys and excess cells return 400.
 - `open_decision` leads the body and `status` follows it (1,000 characters each). Use `section_label` for
   a short topic or progress indicator (60 characters). Each picture gets a screen with its caption and price.
-- Text fits the available space. Longer content continues on additional pages. Tap the arrows or use
+- Everything goes on one slide, at the largest size that fits (76 down to 28 pixels of a 1080p screen). Only what
+  does not fit at 28 continues on further pages; `---` always starts one. Tap the arrows or use
   left/right, Page Up/Down or Space. No automatic advance. The first click or ordinary key requests
   fullscreen where supported. After Esc, press F. Reduced motion disables the transition.
 

@@ -34,6 +34,8 @@
 .talk strong { font-weight: 660; color: var(--accent); }
 .talk [data-piece=point] p { display: grid; grid-template-columns: .8em 1fr; }
 .talk [data-piece=point] p::before { content: ''; width: .24em; height: .24em; border-radius: 50%; margin-top: .53em; background: var(--accent); }
+.talk [data-piece=point] p[data-mark] { grid-template-columns: 1.5em 1fr; }
+.talk [data-piece=point] p[data-mark]::before { content: attr(data-mark); width: auto; height: auto; margin: 0; background: none; color: var(--accent); }
 .talk [data-piece=heading] { font-weight: 650; color: var(--accent); }
 .talk [data-piece=decision] { font-weight: 570; }
 .talk [data-piece=note] { font-size: .78em; color: var(--muted); }
@@ -41,12 +43,24 @@
 .talk-pair { display: grid; grid-template-columns: 1fr 1fr; line-height: 1.14; font-weight: 560; letter-spacing: -.04em; }
 .talk-pair > div { padding-right: 4vw; text-wrap: balance; }
 .talk-pair > div + div { padding: 0 0 0 4vw; border-left: max(1px, var(--u)) solid #51656e; }
+.talk-pair[data-long=true] { font-weight: 420; line-height: 1.26; letter-spacing: -.023em; }
+.talk-pair[data-long=true] > div { text-wrap: pretty; }
 .talk-pair span { display: block; margin-bottom: 1em; }
 .talk blockquote { font: 1.26em/1.16 Georgia, serif; letter-spacing: -.024em; text-wrap: balance; }
 .talk blockquote::before { content: '“'; color: var(--accent); }
 .talk blockquote::after { content: '”'; color: var(--accent); }
 .talk [data-piece=row] { padding: 0; }
-.talk-row { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2vw; border-bottom: max(1px, var(--u)) solid #3c4e57; padding-block: .45em; }
+.talk [data-piece=row] + :not([data-piece=row]) { padding-top: .7em; }
+.talk [data-piece]:not([data-piece=row]) + [data-piece=row] { padding-top: .35em; }
+.talk-row { display: grid; column-gap: 2vw; border-bottom: max(1px, var(--u)) solid #3c4e57; padding-block: .45em; }
+/* A word is only cut when it is too long for any column; otherwise the text gets smaller. */
+.talk-row > div { overflow-wrap: normal; }
+.talk-row > [data-long-word=true] { overflow-wrap: anywhere; }
+.talk-row[data-few=true] { column-gap: 0; padding-block: 0; }
+.talk-row[data-few=true] > div { padding-block: .45em; padding-right: 1.6vw; }
+.talk-row[data-few=true] > div + div { padding-left: 1.6vw; border-left: max(1px, var(--u)) solid #3c4e57; }
+.talk-row[data-more=true] { border-bottom: 0; }
+.talk-row[data-head=true][data-few=true] { font-size: 1em; }
 .talk-row[data-head=true] { color: var(--accent); font-weight: 600; font-size: .78em; }
 .talk [data-piece=photo] { height: 100%; padding: 0; }
 .talk figure { height: 100%; display: grid; grid-template-rows: minmax(0, 1fr) auto; }

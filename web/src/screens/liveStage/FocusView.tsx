@@ -1,54 +1,44 @@
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { StageFocus, StageView } from '@/lib/stageTypes';
-import { blocks, paginate, type Block, type Page } from './slides';
+import { Inline } from './Inline';
+import { blocks, fitPages, type Block, type Page } from './slides';
 import './presentation.css';
 
-function Words({ text }: { text: string }) {
-  return text.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g).map((s, i) =>
-    s.startsWith('**') && s.endsWith('**') ? <strong key={i}>{s.slice(2, -2)}</strong> :
-    s.startsWith('*') && s.endsWith('*') ? <em key={i}>{s.slice(1, -1)}</em> : <Fragment key={i}>{s}</Fragment>);
-}
+const Words = ({ text }: { text: string }) => <Inline text={text} plain />;
+
+/** An option that already says which one it is. */
+const labeled = /^\W*(?:option\b|[ab12][:.)])/i;
 
 function Piece({ block }: { block: Block }) {
   switch (block.kind) {
-    case 'pair': return <div className="talk-pair">{[block.left, block.right].map((s, i) =>
-      <div key={i}><span>Option {i ? 'B' : 'A'}</span><Words text={s} /></div>)}</div>;
-    case 'row': return <div className="talk-row" data-head={block.header}>
-      {block.cells.map((cell, i) => <div key={i}><Words text={cell} /></div>)}
+    case 'pair': return <div className="talk-pair" data-long={Math.max(block.left.length, block.right.length) > 150}>{[block.left, block.right].map((s, i) =>
+      <div key={i}>{!labeled.test(s) && <span>Option {i ? 'B' : 'A'}</span>}<Words text={s} /></div>)}</div>;
+    case 'row': return <div className="talk-row" data-head={block.header} data-few={block.cells.length <= 3} data-more={block.more}
+      style={{ gridTemplateColumns: block.widths.map((n) => `minmax(0, ${n}fr)`).join(' ') }}>
+      {block.cells.map((cell, i) => <div key={i} data-long-word={/\S{25}/.test(cell)}><Words text={cell} /></div>)}
     </div>;
     case 'photo': {
       const { caption, src, price } = block.image;
       return <figure>
         {src ? <img src={src} referrerPolicy="no-referrer" alt={caption || 'Presentation image'} /> : <p>Image unavailable</p>}
-        {(caption || price) && <figcaption>{[caption, price].filter(Boolean).join(' · ')}</figcaption>}
+        {(caption || price) && <figcaption><Words text={[caption, price].filter(Boolean).join(' · ')} /></figcaption>}
       </figure>;
     }
-    case 'point': return <p><span><Words text={block.text} /></span></p>;
+    case 'point': return <p data-mark={block.mark} style={block.level ? { marginLeft: `${block.level}em` } : undefined}><span><Words text={block.text} /></span></p>;
     case 'quote': return <blockquote><Words text={block.text} /></blockquote>;
     default: return <p><Words text={block.text} /></p>;
   }
 }
 
-const sizes = [76, 68, 60, 54, 48, 44, 40];
-function measure(box: HTMLElement, items: Block[]): Page[] {
+function measure(box: HTMLElement, items: Block[], narrow: boolean): Page[] {
   const nodes = Array.from(box.querySelectorAll<HTMLElement>('.talk-ruler > [data-piece]'));
-  const available = box.clientHeight - 2;
-  const font = (size: number) => { box.style.fontSize = `calc(var(--u) * ${size})`; };
-  // Paginate at a comfortable reading size first, then enlarge sparse pages.
-  font(54);
-  const pages = paginate(items, nodes.map(el => el.getBoundingClientRect().height), available, 54);
-  // Fit each page independently. Exceptional tall blocks may need a smaller
-  // size, e.g. an unbroken word in a multi-line comparison on a short display.
-  const unresolved = new Set(pages.filter(page => items[page.indices[0]!]!.kind !== 'photo'));
-  for (const size of [...sizes, 36, 32, 28, 24, 20, 16]) {
-    if (!unresolved.size) break;
-    font(size);
-    for (const page of unresolved) {
-      page.size = size;
-      if (page.indices.reduce((sum, i) => sum + nodes[i]!.getBoundingClientRect().height, 0) <= available) unresolved.delete(page);
-    }
-  }
-  return pages;
+  return fitPages(items, (size) => {
+    box.style.fontSize = `calc(var(--u) * ${size})`;
+    return {
+      heights: nodes.map((el) => el.getBoundingClientRect().height),
+      whole: nodes.map((el) => el.dataset.piece !== 'row' || Array.from(el.querySelectorAll('.talk-row > div')).every((cell) => cell.scrollWidth <= cell.clientWidth + 1)),
+    };
+  }, box.clientHeight - 2, narrow ? 40 : 28);
 }
 
 type Props = { focus: StageFocus; activity: StageView['live_activity']; reconnecting: boolean };
@@ -76,7 +66,12 @@ export function FocusView({ focus, activity, reconnecting }: Props) {
         }
       }
       if (!items.length || !el.clientHeight) return;
-      const next = measure(el, items);
+      let next = measure(el, items, narrow);
+      // A full slide needs the height more than its title does.
+      if (title && next.some((p) => p.size < 48) && parseFloat(getComputedStyle(title).fontSize) > el.parentElement!.clientHeight * .062) {
+        title.style.fontSize = 'calc(var(--u) * 66)';
+        next = measure(el, items, narrow);
+      }
       setPages(next);
       setIndex(i => Math.min(i, Math.max(0, next.length - 1)));
     };
@@ -100,8 +95,8 @@ export function FocusView({ focus, activity, reconnecting }: Props) {
   }, [pages.length]);
   return <main className="talk" data-layout={focus.layout} data-only={!items.length}>
     <header>
-      {focus.section_label && <div className="talk-label">{focus.section_label}</div>}
-      {focus.title && <h1>{focus.title}</h1>}
+      {focus.section_label && <div className="talk-label"><Words text={focus.section_label} /></div>}
+      {focus.title && <h1><Words text={focus.title} /></h1>}
     </header>
     <div className="talk-body" ref={box}>
       <div className="talk-ruler" aria-hidden="true">

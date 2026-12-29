@@ -122,6 +122,13 @@ describe('live stage', () => {
       expect((await full({ title: 'Kept off' })).auto_load_from_thread).toBe(false);
     });
 
+    it('keeps bold and lines from HTML as valid markdown', async () => {
+      const { body } = await post({ thread_id: A, title: 'x', html: '<p><b> Next: </b>quotes</p><strong><p>One</p><p>Two</p></strong><table><tr><th><b>A</b></th><th>B</th></tr><tr><td>a<br>b</td><td><ul><li>c</li><li>d</li></ul></td></tr></table>' });
+      expect(body.focus.body).toContain('**Next:** quotes');
+      expect(body.focus.body).toMatch(/\*\*One\*\*\n\n\*\*Two\*\*/);
+      expect(body.focus.body).toContain('| **A** | B |\n|---|---|\n| a<br>b | - c<br>- d |');
+    });
+
     it('reduces HTML to inert presentation text before saving it', async () => {
       const html = '<style>@import "bad"</style><form>bad</form><script>bad</script><iframe>bad</iframe><svg>bad</svg><h2 onclick="bad()">Options</h2><ul><li><b>Dock</b></li><li>Built-in</li></ul><img src="/api/me"><p>' + 'words '.repeat(900) + '</p>';
       const sent = await post({ thread_id: A, html, layout: 'side-by-side' });
