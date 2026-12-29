@@ -171,7 +171,12 @@ email fallback and `james_pushes` log; the thread's follow state does not change
 per key: the same key and text returns the first readback (`push_id`, `status`, `attempts`, `emailed_to`,
 `last_error`) without sending, and a different text or chat is 409 `idempotency_conflict`. Failed sends are not retried.
 
-Messages carry `turn`, `role`, `direction`, `via`, `at`, `text` (up to 20,000 characters) and `source`. Stamped `ledger` rows (since go-live) have a turn and role james, human, bot or veneer. Older messages come from the search index as `history`, with no turn and role user or assistant, only from before the first stamped row.
+Messages carry `turn`, `role`, `direction`, `via`, `at`, `text` (complete) and `source`. Stamped `ledger` rows (since go-live) have a turn and role james, human, bot or veneer. Older messages come from the search index as `history`, with no turn and role user or assistant, only from before the first stamped row.
+
+Message text has no character limit (Nick's rule, December 28, 2026; build #1465); one request may be 32 MB, read only
+after the key is checked. Over 150,000 characters (`INLINE_TEXT_MAX`), the chat gets the first 20,000 plus the whole text
+as a file under `DATA_DIR/uploads`, because Codex refuses input over about a million characters and one message should not
+fill a model's context.
 
 James's replies reach the chat as `[James link · thread <id> · turn <n>]` followed by his text. Done threads archive
 themselves after 7 quiet days. Nothing is deleted.

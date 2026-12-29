@@ -3,7 +3,7 @@ import { ago, createStageFeed, documentForHref, isFresh, keyedImages, loadStage,
 import type { StageBrief, StageDocument } from './stageTypes';
 
 const brief: StageBrief = { thread_id: 'thread-1', title: 'Shoulder brace', workspace: null, folder: null, status: null, open_decision: null, images: [], table: null, catches: [], documents: [], auto_load_from_thread: true, updated_at: '2026-12-28T12:00:00Z' };
-const view = (revision: number | null, title = 'Shoulder brace'): StageAnswer => ({ kind: 'view', offsetMs: 0, content: { brief: { ...brief, title }, liveActivity: null, updatedAt: null, revision } });
+const view = (revision: number | null, title = 'Shoulder brace'): StageAnswer => ({ kind: 'view', offsetMs: 0, content: { brief: { ...brief, title }, focus: null, liveActivity: null, updatedAt: null, revision } });
 
 describe('stage routes', () => {
   it('matches exactly and decodes the project id', () => {

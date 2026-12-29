@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 import { emptyStage, type StageContent, type StageState } from '@/lib/stage';
-import type { StageBrief, StageImage } from '@/lib/stageTypes';
+import type { StageBrief, StageFocus, StageImage } from '@/lib/stageTypes';
 import { StageScreen } from './LiveStage';
 import { followDocumentLink, OpenDecision } from './liveStage/BriefView';
 import { Inline } from './liveStage/Inline';
@@ -11,7 +11,7 @@ const image = (n: number, over: Partial<StageImage> = {}): StageImage => ({ url:
 const sparse: StageBrief = { thread_id: 'thread-1', title: 'Shoulder brace', workspace: null, folder: null, status: null, open_decision: null, images: [], table: null, catches: [], documents: [], auto_load_from_thread: true, updated_at: '2026-12-28T11:58:00Z' };
 const full: StageBrief = { ...sparse, workspace: 'Reflect', folder: 'Sourcing', status: 'Quotes in', open_decision: 'Which factory gets the sample order?', images: [image(1), image(2)], table: { columns: ['Factory', 'Price'], rows: [['**Acme**', '$4.10'], ['Bolt']] }, catches: ['Lead time is *45 days*'], documents: [{ name: 'Spec', path: null, markdown: '# Foam', image_base: null }] };
 const screen = (brief: StageBrief | null, content: Partial<StageContent> = {}, over: Partial<StageState> = {}, props: { onStage?: boolean; working?: boolean } = {}) => renderToStaticMarkup(
-  <StageScreen stage={{ ...emptyStage, status: 'ready', content: { brief, liveActivity: null, updatedAt: '2026-12-28T11:58:00Z', revision: 1, ...content }, ...over }} onStage={props.onStage ?? true} working={props.working ?? false} nowMs={now} />);
+  <StageScreen stage={{ ...emptyStage, status: 'ready', content: { brief, focus: null, liveActivity: null, updatedAt: '2026-12-28T11:58:00Z', revision: 1, ...content }, ...over }} onStage={props.onStage ?? true} working={props.working ?? false} nowMs={now} />);
 const inline = (text: string) => renderToStaticMarkup(<Inline text={text} />);
 
 describe('the live stage', () => {
@@ -45,6 +45,25 @@ describe('the live stage', () => {
     expect(lost).toContain('Reconnecting');
     expect(lost).toContain('$4.10');
     expect(lost).not.toContain('Live,');
+  });
+});
+
+describe('a focused card', () => {
+  const focus: StageFocus = { thread_id: 'thread-1', title: 'Pick the handle', section_label: '2 of 6', status: 'Two samples in', open_decision: 'Foam or cork?', body: '- **Foam** is warmer\n- Cork lasts longer', images: [], updated_at: '2026-12-28T11:58:00Z' };
+  it('shows what James sent and nothing else', () => {
+    const html = screen(null, { focus }, {}, { working: true });
+    for (const text of ['Pick the handle', '2 of 6', 'Two samples in', 'Foam or cork?', 'Cork lasts longer']) expect(html).toContain(text);
+    expect(html).not.toMatch(/Comparison|Catches|Overview|role="tab"|Veneer is working|Updated|Open decision|<img/);
+  });
+  it('wins over a project page and leaves out what is missing', () => {
+    const html = screen(full, { focus: { ...focus, title: null, section_label: null, status: null, body: null } });
+    expect(html).toContain('Foam or cork?');
+    expect(html).not.toMatch(/<h1|Reflect|\$4\.10|Shoulder brace/);
+  });
+  it('shows photos and activity only when they were sent', () => {
+    const html = screen(null, { focus: { ...focus, images: [image(1)] }, liveActivity: { text: 'Calling Acme', at: '2026-12-28T11:57:00Z' } });
+    expect(html).toContain('$1.40');
+    expect(html).toContain('Calling Acme');
   });
 });
 

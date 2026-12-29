@@ -6,11 +6,11 @@ import Database from 'better-sqlite3';
 import express from 'express';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { migrate } from '../src/db/migrate.js';
-import { asksQuestion, backfillThreads, getThread, guessStartedBy, JAMES_MARKER } from '../src/jamesLink/registry.js';
+import { asksQuestion, backfillThreads, ensureThread, getThread, guessStartedBy, JAMES_MARKER } from '../src/jamesLink/registry.js';
 import { createJamesRouter } from '../src/jamesLink/routes.js';
 import { createBuildQueueCoordinator, type BuildQueueCoordinator } from '../src/buildQueue/coordinator.js';
 import { EventEmitter } from 'node:events';
-import { JamesLink, parseEmailCommand, PUSH_GAP_MS, quietThresholdMs } from '../src/jamesLink/service.js';
+import { INLINE_TEXT_MAX, JamesLink, parseEmailCommand, PUSH_GAP_MS, quietThresholdMs } from '../src/jamesLink/service.js';
 import type { MailMessage } from '../src/jamesLink/mail.js';
 import { classifyCheckTurn } from '../src/jamesLink/checks.js';
 
@@ -24,6 +24,7 @@ const fetchMock = vi.fn();
 const sent: Array<{ to: string; subject: string; body: string }> = [];
 let failEmailTo: string | null = null;
 let inbox: MailMessage[] = [];
+const savedFiles: Array<{ name: string; text: string }> = [];
 const posted: Array<{ id: string; text: string }> = [];
 let liveStatus = 'idle';
 let link: JamesLink;
@@ -85,6 +86,7 @@ beforeAll(async () => {
     now: () => clock,
     publicOrigin: 'https://veneer.example.com',
     postToChat: async (id, text) => { posted.push({ id, text }); return { disposition: 'running' }; },
+    saveText: (name, text) => { savedFiles.push({ name, text }); return `/data/uploads/x/${name}`; },
     statusOf: async () => liveStatus,
     sleep: async () => undefined,
   });
@@ -1094,5 +1096,51 @@ describe('report_to_james (build #1351): routine runs set to report to James', (
     const payload = JSON.parse(fetchMock.mock.calls[0]![1].body);
     expect(payload.urgent).toBe(true);
     expect(payload.items.at(-1)).toMatchObject({ kind: 'routine_alert', urgent: true, urgent_for_nick: 'phone' });
+  });
+});
+
+describe('long messages', () => {
+  const E = 'ffffffff-1465-4555-8555-555555555555';
+  const brief = 'Meeting “brief” – naïve café 会议 😀. ';
+  const long = (n: number) => brief.repeat(Math.floor(n / brief.length)).padEnd(n, '.');
+  const post = async (p: string, body: unknown, key?: string) => { const res = await api(p, { method: 'POST', body: JSON.stringify(body) }, key); return { status: res.status, body: await res.json() as any }; };
+  beforeAll(() => {
+    addConversation(E, 'Sage'); ensureThread(db, E);
+    db.prepare("INSERT INTO projects (id, slug, name) VALUES ('long-p', 'long-p', 'Long')").run();
+    db.prepare("INSERT INTO bot_registrations (conversation_id, name, registered_by) VALUES (?, 'LongBot', 1)").run(E);
+  });
+  beforeEach(() => { posted.length = 0; savedFiles.length = 0; });
+
+  it('delivers 89,710 characters inline and reads them back whole', async () => {
+    const text = long(89_710);
+    const created = await post('/api/james/threads', { project_id: 'long-p', title: 'Meeting', text });
+    expect(created.status).toBe(201);
+    expect(posted[0]!.text.endsWith(text)).toBe(true);
+    expect(savedFiles).toEqual([]);
+    const read = await (await api(`/api/james/threads/${created.body.thread_id}`)).json() as any;
+    expect(read.messages.at(-1).text === text).toBe(true);
+  });
+
+  it.each(['thread', 'reply', 'bot'])('attaches the whole text of 600,000 characters: %s', async (kind) => {
+    const text = long(600_000);
+    let result;
+    if (kind === 'thread') result = await post('/api/james/threads', { project_id: 'long-p', title: 'Huge', text });
+    else if (kind === 'bot') result = await post('/api/james/bots/LongBot/message', { text });
+    else result = await post(`/api/james/threads/${E}/reply`, { expected_turn: getThread(db, E)?.turn ?? 0, text });
+    expect(result.body.ok).toBe(true);
+    expect(savedFiles).toHaveLength(1);
+    expect(savedFiles[0]!.text === text).toBe(true);
+    expect(posted[0]!.text).toContain(`- /data/uploads/x/${savedFiles[0]!.name}`);
+    expect(posted[0]!.text.length).toBeLessThan(INLINE_TEXT_MAX);
+    const row = db.prepare("SELECT excerpt FROM james_thread_messages WHERE conversation_id = ? AND author = 'james' ORDER BY turn DESC LIMIT 1").get(result.body.thread_id) as { excerpt: string };
+    expect(row.excerpt === text).toBe(true);
+  });
+
+  it('checks the key before the body and says when a request is too large', async () => {
+    const huge = { text: 'x'.repeat(33 * 1024 * 1024) };
+    expect((await post('/api/james/bots/LongBot/message', huge)).status).toBe(413);
+    const res = await api('/api/james/threads', { method: 'POST', body: '{broken' }, 'wrong-key');
+    expect(res.status).toBe(401);
+    expect((await api('/api/james/threads', { method: 'POST', body: '{broken' })).status).toBe(400);
   });
 });

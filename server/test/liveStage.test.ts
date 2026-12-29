@@ -100,7 +100,7 @@ describe('live stage', () => {
 
   describe('updates', () => {
     it('starts empty and needs a thread the first time', async () => {
-      expect(await stage()).toEqual({ ok: true, revision: 0, updated_at: null, live_activity: null, brief: null });
+      expect(await stage()).toEqual({ ok: true, revision: 0, updated_at: null, live_activity: null, brief: null, focus: null });
       expect(await post({ title: 'x' })).toMatchObject({ status: 400, body: { error: 'thread_id_required', field: 'thread_id' } });
       expect(await post({ thread_id: 'dddddddd' })).toMatchObject({ status: 404, body: { error: 'thread_not_found' } });
       expect(await post({ thread_id: PRIVATE })).toMatchObject({ status: 404 });
@@ -116,6 +116,69 @@ describe('live stage', () => {
       expect((await post({ title: '', status: '', catches: [], live_activity: '' })).body).toMatchObject({ live_activity: null, brief: { title: 'Portable sweeper', status: null, catches: [] } });
       expect((await post({ status: null, catches: null, auto_load_from_thread: false })).body.brief).toMatchObject({ title: 'Portable sweeper', workspace: 'Shop', status: null, catches: [], table: null, images: [], documents: [] });
       expect((await post({ title: 'Kept off' })).body.brief.auto_load_from_thread).toBe(false);
+    });
+
+    describe('focused card', () => {
+      const card = { title: 'Pick one', status: 'Quoting', open_decision: 'Which one?', images: [] };
+      const secret = () => {
+        const doc = put('out/sweeper/spec.md', '# Spec\n\n| Supplier | FOB | MOQ |\n|---|---|---|\n| Haoda | $49 | 500 |\n\n**Risks:**\n- Haoda is slow');
+        put('out/sweeper/front.png');
+        say(A, `See [spec](${doc})`);
+      };
+
+      it('shows only what James sent, on every read', async () => {
+        secret();
+        expect(JSON.stringify((await post({ thread_id: A })).body)).toContain('Haoda');
+        const sent = await post({ thread_id: A, ...card });
+        const focus = { thread_id: A, title: 'Pick one', section_label: null, status: 'Quoting', open_decision: 'Which one?', body: null, images: [] };
+        expect(sent.body).toMatchObject({ brief: null, focus });
+        for (const view of [await stage(), (await james('/stage')).body, await make().view()]) {
+          expect(view).toMatchObject({ brief: null, live_activity: null, focus });
+          expect(JSON.stringify(view)).not.toMatch(/Haoda|Hemisphere|Shop|Portable|spec/i);
+        }
+        // The project's own page is unchanged, and a thread_id alone brings it back.
+        expect((await get(`/brief/${A}`)).body.brief).toMatchObject({ title: 'Portable sweeper', workspace: 'Shop', table: { rows: [['Haoda', '$49', '500']] } });
+        expect((await post({ thread_id: A })).body).toMatchObject({ focus: null, brief: { title: 'Portable sweeper', table: { rows: [['Haoda', '$49', '500']] } } });
+      });
+
+      it('takes a long body, a label and a long status', async () => {
+        const body = '- point\n'.repeat(2_000).trim();
+        expect((await post({ thread_id: A, title: 'Long', body, section_label: '2 of 6', status: 's'.repeat(1_000) })).body.focus).toMatchObject({ body, section_label: '2 of 6' });
+        expect(await post({ body: 'x'.repeat(20_001) })).toMatchObject({ status: 400, body: { field: 'body' } });
+        expect(await post({ section_label: 'x'.repeat(61) })).toMatchObject({ status: 400, body: { field: 'section_label' } });
+      });
+
+      it('starts over on a title and changes the card without one', async () => {
+        await post({ thread_id: A, ...card, body: 'First', live_activity: 'Calling' });
+        expect((await post({ status: 'Ordered', body: null })).body).toMatchObject({ live_activity: { text: 'Calling' }, focus: { title: 'Pick one', status: 'Ordered', open_decision: 'Which one?', body: null } });
+        expect((await post({ live_activity: 'Writing' })).body).toMatchObject({ live_activity: { text: 'Writing' }, focus: { status: 'Ordered' } });
+        expect((await post({ title: 'Next', body: 'Second' })).body).toMatchObject({ live_activity: null, focus: { title: 'Next', status: null, open_decision: null, body: 'Second' } });
+      });
+
+      it('stays focused on another thread, and leaves it only for the page or its panels', async () => {
+        await post({ thread_id: A, ...card });
+        expect((await post({ thread_id: B, title: 'Other' })).body).toMatchObject({ brief: null, focus: { thread_id: B, title: 'Other', status: null } });
+        expect((await post({ thread_id: B, title: 'Other', images: [], table: { columns: ['A'], rows: [] }, catches: [], spec_markdown: '' })).body.focus).toMatchObject({ title: 'Other' });
+        expect((await post({ table: { columns: ['A'], rows: [['1']] } })).body).toMatchObject({ focus: null, brief: { thread_id: B, title: 'Wide work', table: { rows: [['1']] } } });
+        expect((await post({ view: 'focus', title: 'Again' })).body.focus.title).toBe('Again');
+        expect((await post({ view: 'full', title: 'Page' })).body).toMatchObject({ focus: null, brief: { title: 'Page' } });
+      });
+
+      it('refuses what it cannot show', async () => {
+        await post({ thread_id: A });
+        expect(await post({ view: 'focus' })).toMatchObject({ status: 400, body: { field: 'view' } });
+        expect(await post({ body: 'x', catches: ['c'] })).toMatchObject({ status: 400, body: { field: 'body' } });
+        expect(await post({ view: 'focus', title: 'x', catches: ['c'] })).toMatchObject({ status: 400, body: { field: 'catches' } });
+        expect(await post({ view: 'full', section_label: '1 of 2' })).toMatchObject({ status: 400, body: { field: 'section_label' } });
+        expect((await stage()).revision).toBe(1);
+      });
+
+      it('shows its own pictures', async () => {
+        put('out/a.png');
+        const { body } = await post({ thread_id: A, title: 'x', body: 'y', images: [{ url: 'out/a.png' }] });
+        expect(body.focus.images).toHaveLength(1);
+        expect(body.focus.images[0].src).toContain('/api/stage/asset/');
+      });
     });
 
     it('brings a saved brief back on a switch, clears the activity, and survives a restart', async () => {
@@ -229,8 +292,6 @@ describe('live stage', () => {
       expect(again.body).toEqual(first.body);
       expect((await stage()).revision).toBe(1);
       expect((await post({ ...big, title: 'z' }, { idem: 'stage-key-1' })).status).toBe(409);
-      const other = await fetch(`${base}/api/james/threads`, { method: 'POST', body: JSON.stringify(big), headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' } });
-      expect(other.status).toBe(413);
     });
 
     it('leaves what James may not read out of his copy, with everything taken from it', async () => {

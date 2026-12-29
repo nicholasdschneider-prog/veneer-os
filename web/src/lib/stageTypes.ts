@@ -34,14 +34,29 @@ export interface StageBrief {
   auto_load_from_thread: boolean;
   updated_at: string;
 }
+/** A focused card: only what James sent for it, nothing from the thread. */
+export interface StageFocus {
+  thread_id: string;
+  title: string | null;
+  /** Where this card is in a series, e.g. "2 of 6". */
+  section_label: string | null;
+  status: string | null;
+  open_decision: string | null;
+  /** Markdown. */
+  body: string | null;
+  images: StageImage[];
+  updated_at: string;
+}
 export interface StageView {
   ok: true;
   /** Rises on every change. */
   revision: number;
   updated_at: string | null;
   live_activity: { text: string; at: string } | null;
-  /** Null until James puts a project up. */
+  /** Null until James puts a project up, and while a focused card is up. */
   brief: StageBrief | null;
+  /** Set while a focused card is up: it is then everything the page gets. */
+  focus: StageFocus | null;
 }
 export interface BriefView { ok: true; brief: StageBrief }
 

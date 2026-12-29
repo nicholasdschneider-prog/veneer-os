@@ -274,7 +274,7 @@ describe('James decision cards', () => {
 
   it('documents the current version', async () => {
     const { body } = await get('/docs');
-    expect(body.version).toBe(13);
+    expect(body.version).toBe(14);
     expect(body.endpoints.filter((e: any) => e.path.startsWith('/decisions'))).toHaveLength(6);
   });
 });

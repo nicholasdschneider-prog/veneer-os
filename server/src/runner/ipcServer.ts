@@ -663,7 +663,9 @@ function isJsonRequest(req: http.IncomingMessage): boolean {
 function readBody(req: http.IncomingMessage): Promise<Record<string, any>> {
   return new Promise((resolve, reject) => {
     let raw = '';
-    req.on('data', (chunk) => {
+    // Decoded as one stream: a character can be split between two chunks.
+    req.setEncoding('utf8');
+    req.on('data', (chunk: string) => {
       raw += chunk;
     });
     req.on('end', () => {

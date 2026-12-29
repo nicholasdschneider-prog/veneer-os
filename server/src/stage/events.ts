@@ -18,7 +18,8 @@ export const emitStageChange = (revision: number, threadId: string | null) => {
 export function stageTurnDone(db: Database.Database, conversationId: string): void {
   const row = db.prepare(
     `SELECT s.revision FROM stage_state s LEFT JOIN stage_briefs b ON b.conversation_id = s.conversation_id
-      WHERE s.id = 1 AND s.conversation_id = ? AND COALESCE(json_extract(b.brief_json, '$.auto_load_from_thread'), 1) = 1`,
+      WHERE s.id = 1 AND s.conversation_id = ? AND COALESCE(json_extract(b.brief_json, '$.auto_load_from_thread'), 1) = 1
+        AND json_extract(b.brief_json, '$.focus') IS NULL`,
   ).get(conversationId) as { revision: number } | undefined;
   if (row) emitStageChange(row.revision, conversationId);
 }

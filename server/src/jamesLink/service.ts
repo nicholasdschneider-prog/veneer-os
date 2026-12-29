@@ -52,6 +52,13 @@ const DIGEST_MAX_PUSHES = 150;
 const DIGEST_KIND_LINES = 8;
 export const EMAIL_COMMAND_SENDERS = ['nicks@mail.grokbot.com', 'nick@elkhartrvparts.com'];
 const MAX_LIST = 50;
+/**
+ * A longer message reaches the agent as a file with its start inline: Codex
+ * refuses input over about a million characters, and one message should not fill
+ * a model's context. The ledger always keeps the whole text.
+ */
+export const INLINE_TEXT_MAX = 150_000;
+const INLINE_HEAD = 20_000;
 
 export interface JamesLinkDeps {
   db: Database.Database;
@@ -65,6 +72,8 @@ export interface JamesLinkDeps {
   postToChat(conversationId: string, text: string): Promise<{ disposition?: string }>;
   /** The same, but handed to the reply being written now when there is one. */
   steerToChat?(conversationId: string, text: string): Promise<{ disposition?: string }>;
+  /** Save text as a file the chat's agent can read, as a composer upload is. Returns its path. */
+  saveText?(name: string, text: string): string;
   statusOf(conversationId: string): Promise<string>;
   /** Stop the chat's browser before a project move drops its project-scoped profile binding. */
   stopBrowser?(conversationId: string): Promise<unknown>;
@@ -326,12 +335,13 @@ export class JamesLink {
       })();
       return { ok: false as const, status: 400, error: 'not_a_bot', detail: 'approved_action is tracked only for an active registered bot\'s chat.', current_turn: stamped.turn - 1 };
     }
-    const body = `${JAMES_MARKER} · thread ${id} · turn ${stamped.turn}]\nFrom James (direct, no Nick relay): ${text}${tracked ? this.approved.footer(tracked.row) : ''}`;
+    const body = (message: string) => `${JAMES_MARKER} · thread ${id} · turn ${stamped.turn}]\nFrom James (direct, no Nick relay): ${message}${tracked ? this.approved.footer(tracked.row) : ''}`;
     const approved = tracked ? { id: tracked.row.id, state: tracked.row.state, created: tracked.created, detected: tracked.row.detected === 1, next_check_at: tracked.row.next_check_at } : null;
     try {
       this.db.prepare('UPDATE james_threads SET james_pending_since = ?, james_answer_turn_id = NULL WHERE conversation_id = ?')
         .run(iso(this.deps.now()), id);
-      const posted = await (steer && this.deps.steerToChat ? this.deps.steerToChat(id, body) : this.deps.postToChat(id, body));
+      const message = body(this.deliverable(text, stamped.turn));
+      const posted = await (steer && this.deps.steerToChat ? this.deps.steerToChat(id, message) : this.deps.postToChat(id, message));
       return { ok: true as const, thread_id: id, turn: stamped.turn, thread: this.summary(getThread(this.db, id)!), disposition: posted.disposition ?? 'posted', ...(approved ? { approved_action: approved } : {}) };
     } catch (err) {
       // Undo the stamp so James can retry at the same turn.
@@ -342,6 +352,14 @@ export class JamesLink {
       })();
       return { ok: false as const, status: 502, error: 'post_failed', detail: (err as Error).message, current_turn: stamped.turn - 1 };
     }
+  }
+
+  private deliverable(text: string, turn: number): string {
+    if (text.length <= INLINE_TEXT_MAX || !this.deps.saveText) return text;
+    const file = this.deps.saveText(`james-message-turn-${turn}.md`, text);
+    // Not between the two halves of an emoji.
+    const head = text.slice(0, INLINE_HEAD).replace(/[\uD800-\uDBFF]$/, '');
+    return `${head}\n\n[This message is ${text.length.toLocaleString('en-US')} characters. Only its first ${head.length.toLocaleString('en-US')} are above; the attached file has all of it. Read the whole file before you act or answer.]\n\nAttached files (saved on this server — read them from these paths):\n- ${file}`;
   }
 
   /** Start a new thread under James's name; he follows it for pushes. */

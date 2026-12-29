@@ -1,3 +1,6 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import express, { type Router } from 'express';
 import type { AppContext } from '../context.js';
 import type { MoveBuildActor, MoveBuildTarget } from '../buildQueue/coordinator.js';
@@ -42,6 +45,13 @@ export function startJamesLink(ctx: AppContext, api: Router) {
     publicOrigin: ctx.config.appPublicOrigin ?? null,
     postToChat: async (conversationId, text) => ctx.manager.postMessage(conversationId, text, ownerId()),
     steerToChat: async (conversationId, text) => ctx.manager.steerMessage(conversationId, text, ownerId()),
+    saveText: (name, text) => {
+      const dir = path.join(ctx.config.dataDir, 'uploads', crypto.randomBytes(5).toString('hex'));
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, name);
+      fs.writeFileSync(file, text);
+      return file;
+    },
     statusOf: (conversationId) => ctx.manager.statusOf(conversationId),
     stopBrowser: async (conversationId) => ctx.manager.veneerBrowserConversationStop?.(ownerId(), conversationId),
     showNotice: (conversationId, notice) => { ctx.manager.bus.emit('event', conversationId, notice); },

@@ -130,7 +130,8 @@ export function followDocumentLink(href: string, documents: StageDocument[], onD
   if (index !== null) onDocument(index);
 }
 
-function DocumentPane({ doc, documents, onDocument }: { doc: StageDocument; documents: StageDocument[]; onDocument: (index: number) => void }) {
+/** Click handlers for a block of markdown on the TV. */
+export function documentClicks(documents: StageDocument[], onDocument: (index: number) => void) {
   const onClick = (event: MouseEvent) => {
     const href = (event.target as Element).closest?.('a[href]')?.getAttribute('href');
     if (href == null) return;
@@ -138,8 +139,12 @@ function DocumentPane({ doc, documents, onDocument }: { doc: StageDocument; docu
     event.stopPropagation();
     if (event.button === 0 || event.button === 1) followDocumentLink(href, documents, onDocument, (url) => window.open(url, '_blank', 'noopener,noreferrer'));
   };
+  return { onClickCapture: onClick, onAuxClickCapture: onClick };
+}
+
+function DocumentPane({ doc, documents, onDocument }: { doc: StageDocument; documents: StageDocument[]; onDocument: (index: number) => void }) {
   return (
-    <div onClickCapture={onClick} onAuxClickCapture={onClick} className="mx-auto w-full max-w-[90ch] text-base [&_.prose-assistant]:font-sans! [&_.prose-assistant]:text-base!">
+    <div {...documentClicks(documents, onDocument)} className="mx-auto w-full max-w-[90ch] text-base [&_.prose-assistant]:font-sans! [&_.prose-assistant]:text-base!">
       <MarkdownDocumentImageContext.Provider value={doc.image_base}>
         <Markdown markdown={rootDocumentLinks(doc.markdown)} />
       </MarkdownDocumentImageContext.Provider>

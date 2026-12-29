@@ -1,4 +1,4 @@
-import type { BriefView, StageBrief, StageDocument, StageImage, StageView } from './stageTypes';
+import type { BriefView, StageBrief, StageDocument, StageFocus, StageImage, StageView } from './stageTypes';
 
 /* ── Routes ── */
 
@@ -14,6 +14,8 @@ export function stageRoute(routePath: string): { threadId: string | null } | nul
 
 export interface StageContent {
   brief: StageBrief | null;
+  /** A focused card, instead of the project page. */
+  focus: StageFocus | null;
   liveActivity: StageView['live_activity'];
   updatedAt: string | null;
   /** Null on #/brief, whose answer carries none. */
@@ -48,8 +50,8 @@ export async function loadStage(threadId: string | null): Promise<StageAnswer> {
       kind: 'view',
       offsetMs: clockOffset(res.headers.get('date')),
       content: threadId === null
-        ? { brief: data.brief, liveActivity: data.live_activity ?? null, updatedAt: data.updated_at ?? null, revision: data.revision ?? null }
-        : { brief: data.brief, liveActivity: null, updatedAt: data.brief?.updated_at ?? null, revision: null },
+        ? { brief: data.brief, focus: data.focus ?? null, liveActivity: data.live_activity ?? null, updatedAt: data.updated_at ?? null, revision: data.revision ?? null }
+        : { brief: data.brief, focus: null, liveActivity: null, updatedAt: data.brief?.updated_at ?? null, revision: null },
     };
   } catch {
     return { kind: 'waiting' };

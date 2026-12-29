@@ -9,6 +9,7 @@ import Database from 'better-sqlite3';
 import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { migrate } from '../src/db/migrate.js';
+import { createRunnerClient } from '../src/runner/client.js';
 import { createIpcServer } from '../src/runner/ipcServer.js';
 import { ensureIpcSecret, ipcSecretMatches, ipcSecretPath, IPC_SECRET_HEADER } from '../src/runner/ipcSecret.js';
 
@@ -210,5 +211,18 @@ describe('runner IPC /events auth', () => {
 
   it('rejects an upgrade bearing an Origin header', async () => {
     expect(await openEvents({ [IPC_SECRET_HEADER]: secret, Origin: 'https://evil.example' })).toBe(401);
+  });
+});
+
+describe('runner IPC text', () => {
+  it('keeps every character of a long message, however it is split into chunks', async () => {
+    const text = 'naïve “café” 会议 😀 '.repeat(40_000);
+    const client = createRunnerClient({ baseUrl: base, dataDir });
+    try { await client.postMessage('ipc-chat', text, 1); } finally { client.close(); }
+    expect(postedMessages.at(-1)![1] === text).toBe(true);
+    // Not escaped, as another caller may send it.
+    const res = await fetch(`${base}/rpc/postMessage`, { method: 'POST', headers: { 'content-type': 'application/json', [IPC_SECRET_HEADER]: secret }, body: JSON.stringify({ convId: 'ipc-chat', text, actorUserId: 1 }) });
+    expect(res.status).toBe(200);
+    expect(postedMessages.at(-1)![1] === text).toBe(true);
   });
 });

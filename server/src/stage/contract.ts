@@ -36,14 +36,29 @@ export interface StageBrief {
   auto_load_from_thread: boolean;
   updated_at: string;
 }
+/** A focused card: only what James sent for it, nothing from the thread. */
+export interface StageFocus {
+  thread_id: string;
+  title: string | null;
+  /** Where this card is in a series, e.g. "2 of 6". */
+  section_label: string | null;
+  status: string | null;
+  open_decision: string | null;
+  /** Markdown. */
+  body: string | null;
+  images: StageImage[];
+  updated_at: string;
+}
 export interface StageView {
   ok: true;
   /** Rises on every change. */
   revision: number;
   updated_at: string | null;
   live_activity: { text: string; at: string } | null;
-  /** Null until James puts a project up. */
+  /** Null until James puts a project up, and while a focused card is up. */
   brief: StageBrief | null;
+  /** Set while a focused card is up: it is then everything the page gets. */
+  focus: StageFocus | null;
 }
 export interface BriefView { ok: true; brief: StageBrief }
 
@@ -59,9 +74,14 @@ export const StageUpdateBody = z.object({
   /** Required the first time and to switch projects; omitted, the update applies to the project on the stage. */
   thread_id: z.string().trim().min(8).max(100).optional(),
   title: optionalText(200),
-  status: optionalText(200),
+  status: optionalText(1_000),
   open_decision: optionalText(1_000),
   live_activity: optionalText(300),
+  /** 'focus' shows only this card; 'full' shows the project page. Omitted, the fields decide (store.ts). */
+  view: z.enum(['focus', 'full']).optional(),
+  /** Focused card only: markdown text, and its place in a series. */
+  body: optionalText(20_000),
+  section_label: optionalText(60),
   images: z.array(z.object({
     url: z.string().trim().min(1).max(4_096),
     caption: optionalText(300),

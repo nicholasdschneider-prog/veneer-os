@@ -17,7 +17,6 @@ export type Author = 'james' | 'human' | 'bot' | 'veneer';
 export const JAMES_MARKER = '[James link';
 export const EXCERPT_MAX = 4000;
 /** The stamped ledger keeps the message text itself, up to this length. */
-export const LEDGER_TEXT_MAX = 20_000;
 
 export interface ThreadRow {
   conversation_id: string;
@@ -182,7 +181,7 @@ export function stampMessage(db: Database.Database, input: StampInput, nowMs = D
     db.prepare(
       `INSERT INTO james_thread_messages (conversation_id, turn, direction, author, via, source_ref, excerpt, at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(input.conversationId, turn, input.direction, input.author, input.via, input.sourceRef, excerpt(input.text, LEDGER_TEXT_MAX), now);
+    ).run(input.conversationId, turn, input.direction, input.author, input.via, input.sourceRef, input.text.trim(), now);
     // James writing in a thread follows it, except a bot's standing chat: there only his own answer is pushed.
     // A mention of James by someone else no longer follows (build #1350).
     const followed = thread.followed

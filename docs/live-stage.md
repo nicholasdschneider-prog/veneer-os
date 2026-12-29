@@ -39,6 +39,24 @@ Both are for the owner's login only and have no navigation (`web/src/screens/Liv
 - A `table` row is a list in column order or an object keyed by column. Short rows are padded; a row that is too long or
   names an unknown column is 400.
 
+## Focused card
+
+For a client in the room: the screen shows only what James sent, in the largest type that fits. `StageView.focus` is set
+and `brief` is null, so nothing from the thread reaches the browser: no table, catches, documents, workspace, chat title
+or supplier names. The thread, its files and its cards are not even read. `#/brief/<thread_id>` stays the full page.
+
+- **Fields:** `title`, `section_label` ("2 of 6", 60 characters), `status` (1,000), `open_decision` (1,000), `body`
+  (markdown, 20,000), `images`, plus `live_activity`.
+- **What makes a card:** `body` or `section_label`; or `title` or `open_decision` together with `images: []`; or
+  `view: "focus"`. While a card is up, any of its fields keeps the screen focused, also for another thread.
+- **What brings the full page back:** a `thread_id` alone, `view: "full"`, or a `table`, `catches` or `spec_markdown` with
+  content. Empty ones are ignored on a card. Mixing card-only fields with full-page ones is 400.
+- A call with a `title` starts a new card and nothing of the last one stays. A call without one changes the card that is
+  up; `null` or an empty value removes a field.
+- It is saved as `focus` inside `stage_briefs.brief_json`, apart from the full page's fields.
+- About 2,000 characters fit a 1920x1080 screen, in two columns when long; more than that scrolls.
+- On `#/stage` the first click or key press goes full screen (browsers allow it only then). After Esc, F brings it back.
+
 ## What the thread provides
 
 With `auto_load_from_thread` (the default) every field James has not set is read from the thread on each request:
@@ -76,6 +94,7 @@ not a source: it never lists markdown files.
 {
   thread_id?: string, title?: string | null, status?: string | null, open_decision?: string | null,
   live_activity?: string | null,
+  view?: 'focus' | 'full', body?: string | null, section_label?: string | null,   // focused card
   images?: { url: string, caption?: string | null, supplier?: string | null, price?: string | null }[] | null,  // 60
   table?: { columns: string[], rows: (cell[] | Record<string, cell>)[] } | null,                                // 12 x 100
   catches?: string[] | null,        // 40, inline markdown

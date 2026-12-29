@@ -51,6 +51,19 @@ export function jamesAuth(getSecret: (name: string) => string | null) {
   };
 }
 
+/**
+ * Message text has no length limit of its own (Nick's rule, December 28, 2026);
+ * this only keeps one request from filling the web process's memory. The key is
+ * checked before the body is read.
+ */
+const jamesBody = [
+  express.json({ limit: '32mb' }),
+  (error: Error & { status?: number }, _req: Request, res: Response, _next: NextFunction) => {
+    const tooLarge = error.status === 413;
+    res.status(tooLarge ? 413 : 400).json({ ok: false, error: tooLarge ? 'body_too_large' : 'invalid_json', detail: tooLarge ? 'The body may be up to 32 MB.' : 'The body is not valid JSON.' });
+  },
+] as const;
+
 const ListQuery = z.object({
   started_by: z.enum(STARTED_BY).optional(),
   status: z.string().optional(),
@@ -73,7 +86,7 @@ const ApprovedActionBody = z.object({
   order_ref: z.string().trim().min(1).max(64).optional(),
   ticket_ref: z.string().trim().min(1).max(64).optional(),
 }).strict();
-const ReplyBody = z.object({ expected_turn: z.number().int().min(0), text: z.string().trim().min(1).max(20_000), approved_action: ApprovedActionBody.optional(), steer: z.boolean().optional() });
+const ReplyBody = z.object({ expected_turn: z.number().int().min(0), text: z.string().trim().min(1), approved_action: ApprovedActionBody.optional(), steer: z.boolean().optional() });
 const ApprovedListQuery = z.object({
   state: z.string().optional(),
   thread_id: z.string().optional(),
@@ -91,9 +104,9 @@ const NewThreadBody = z.object({
   project_id: z.string().trim().min(1),
   folder_id: z.string().trim().min(1).nullable().optional(),
   title: z.string().trim().min(1).max(200),
-  text: z.string().trim().min(1).max(20_000),
+  text: z.string().trim().min(1),
 });
-const BotMessageBody = z.object({ text: z.string().trim().min(1).max(20_000), expected_turn: z.number().int().min(0).optional(), approved_action: ApprovedActionBody.optional() });
+const BotMessageBody = z.object({ text: z.string().trim().min(1), expected_turn: z.number().int().min(0).optional(), approved_action: ApprovedActionBody.optional() });
 const StatusBody = z.object({ expected_turn: z.number().int().min(0).optional() }).optional();
 const FollowBody = z.object({ follow: z.boolean() });
 const ProjectBody = z.object({ project_id: z.string().trim().min(1) });
@@ -113,8 +126,8 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
   // The owner gateway has its own body sizes, idempotency rules and log.
   if (ui) router.use('/ui', auth, ui);
   if (stage) router.post('/stage', auth, ...stageBody, (_req: Request, _res: Response, next: NextFunction) => next());
-  router.use(express.json({ limit: '128kb' }));
   router.use(auth);
+  router.use(...jamesBody);
   router.use(idempotency(db));
 
   if (decisions) router.use('/decisions', decisions);

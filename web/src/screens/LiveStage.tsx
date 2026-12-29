@@ -2,7 +2,9 @@ import { createPortal } from 'react-dom';
 import type { StageState } from '@/lib/stage';
 import { useTvTheme, useWakeLock } from './callHud/tvScreen';
 import { BriefView, PulseStrip } from './liveStage/BriefView';
+import { FocusView } from './liveStage/FocusView';
 import { STAGE_SCALE } from './liveStage/scale';
+import { useFullscreen } from './liveStage/useFullscreen';
 import { useStage, useStageNow, useThreadWorking } from './liveStage/useStage';
 
 function Message({ title, detail }: { title: string; detail: string }) {
@@ -19,6 +21,7 @@ export function StageScreen({ stage, onStage, working, nowMs }: { stage: StageSt
   if (status === 'loading') return null;
   if (status === 'forbidden') return <Message title="Only for the owner" detail="Sign in with the owner’s login to see this page." />;
   if (status === 'missing') return <Message title="Project not found" detail="It may have been deleted, or the link is wrong." />;
+  if (content?.focus) return <FocusView focus={content.focus} activity={content.liveActivity} reconnecting={reconnecting} />;
   if (!content?.brief) {
     if (!onStage) return <Message title="Opening the project" detail="This screen keeps trying. The project appears by itself." />;
     return <Message title="Nothing on the stage" detail={`James puts a project up here. It appears by itself.${reconnecting ? ' Reconnecting.' : ''}`} />;
@@ -31,6 +34,7 @@ export function StageScreen({ stage, onStage, working, nowMs }: { stage: StageSt
 export function LiveStage({ threadId }: { threadId: string | null }) {
   useTvTheme();
   useWakeLock();
+  useFullscreen(threadId === null);
   const stage = useStage(threadId);
   const working = useThreadWorking(stage.content?.brief?.thread_id ?? null);
   const now = useStageNow(stage.offsetMs);

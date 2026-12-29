@@ -4,7 +4,7 @@ import type Database from 'better-sqlite3';
 import { canViewConversation } from '../conversations/access.js';
 import type { ConversationRow, UserRow } from '../db/db.js';
 import { resolveThreadId } from '../jamesLink/registry.js';
-import type { BriefView, StageBrief, StageDocument, StageImage, StageUpdate, StageView } from './contract.js';
+import type { BriefView, StageBrief, StageDocument, StageFocus, StageImage, StageUpdate, StageView } from './contract.js';
 import { DOCUMENT, IMAGE, locate, openChecked, stagePlace, type Relocated, type StageFile, type StagePlace } from './files.js';
 import { bestTable, documentLinks, parseMarkdown, type Parsed } from './parse.js';
 import { createStageStore, type StoredBrief } from './store.js';
@@ -96,7 +96,7 @@ export function createStageService(deps: StageDeps) {
         if (file && !files.has(file.real)) files.set(file.real, file);
       }
     };
-    await collect((db.prepare('SELECT excerpt FROM james_thread_messages WHERE conversation_id = ? ORDER BY turn DESC LIMIT ?').all(id, LIMITS.messages) as { excerpt: string }[]).map((r) => r.excerpt));
+    await collect((db.prepare('SELECT substr(excerpt, 1, ?) AS excerpt FROM james_thread_messages WHERE conversation_id = ? ORDER BY turn DESC LIMIT ?').all(LIMITS.messageChars, id, LIMITS.messages) as { excerpt: string }[]).map((r) => r.excerpt));
     // Older replies come from the search index, where a path may be masked; one that finds nothing is ignored.
     await collect((db.prepare("SELECT substr(body, 1, ?) AS body FROM bot_search_documents WHERE conversation_id = ? AND kind = 'assistant' ORDER BY at DESC LIMIT ?")
       .all(LIMITS.messageChars, id, LIMITS.replies) as { body: string }[]).map((r) => r.body));
@@ -112,7 +112,7 @@ export function createStageService(deps: StageDeps) {
   }
 
   function newestReply(id: string): Source | null {
-    const row = (db.prepare("SELECT turn AS ref, excerpt AS body FROM james_thread_messages WHERE conversation_id = ? AND direction = 'from_veneer' ORDER BY turn DESC LIMIT 1").get(id)
+    const row = (db.prepare("SELECT turn AS ref, substr(excerpt, 1, ?) AS body FROM james_thread_messages WHERE conversation_id = ? AND direction = 'from_veneer' ORDER BY turn DESC LIMIT 1").get(LIMITS.messageChars, id)
       ?? db.prepare("SELECT id AS ref, substr(body, 1, ?) AS body FROM bot_search_documents WHERE conversation_id = ? AND kind = 'assistant' ORDER BY at DESC LIMIT 1").get(LIMITS.messageChars, id)) as { ref: string | number; body: string } | undefined;
     return row ? parsed(`message:${id}:${row.ref}:${row.body.length}`, () => row.body) : null;
   }
@@ -224,17 +224,37 @@ export function createStageService(deps: StageDeps) {
     };
   }
 
+  /** Reads nothing from the thread, its files or its cards: only what James sent for the card. */
+  async function composeFocus(id: string, reader?: StageReader): Promise<StageFocus | null> {
+    const saved = store.brief(id);
+    const focus = saved?.stored.focus;
+    if (!focus) return null;
+    const place = focus.images?.length ? await placeOf(conversation(id)?.project_id ?? null) : null;
+    return {
+      thread_id: id,
+      title: focus.title ?? null,
+      section_label: focus.section_label ?? null,
+      status: focus.status ?? null,
+      open_decision: focus.open_decision ?? null,
+      body: focus.body ?? null,
+      images: focus.images ? await jamesImages(id, place, focus.images, reader) : [],
+      updated_at: iso(saved.updatedMs),
+    };
+  }
+
   return {
     update: (body: StageUpdate) => { store.update(body, resolve); },
     async view(reader?: StageReader): Promise<StageView> {
       const state = store.state();
       const id = state?.conversation_id ? resolve(state.conversation_id) : null;
+      const focus = id ? await composeFocus(id, reader) : null;
       return {
         ok: true,
         revision: state?.revision ?? 0,
         updated_at: state ? iso(state.updated_ms) : null,
         live_activity: id && state?.live_activity ? { text: state.live_activity, at: iso(state.live_activity_ms ?? state.updated_ms) } : null,
-        brief: id ? await compose(id, reader) : null,
+        brief: id && !focus ? await compose(id, reader) : null,
+        focus,
       };
     },
     async brief(idOrPrefix: string, reader?: StageReader): Promise<BriefView | null> {
