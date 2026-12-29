@@ -22,6 +22,9 @@ import type { StageBrief, StageView } from '../src/stage/contract.js';
 import { imageType } from '../src/stage/files.js';
 import { documentLinks, parseMarkdown } from '../src/stage/parse.js';
 import { createJamesStageRouter, createStageRouter } from '../src/stage/routes.js';
+import { CaptureError, type CaptureJob } from '../src/stage/capture.js';
+import { createScreens } from '../src/stage/screens.js';
+import { createScreenshots } from '../src/stage/screenshot.js';
 import { createStageService, type StageService } from '../src/stage/service.js';
 
 const MIGRATIONS = fileURLToPath(new URL('../src/db/migrations', import.meta.url));
@@ -36,6 +39,7 @@ describe('live stage', () => {
   let db: Database.Database, tmp: string, root: string, relocated: string, server: Server, base: string, bus: EventEmitter, service: StageService, ctx: AppContext;
   let who: { user: UserRow; agent?: string; spare?: string };
   let identity: { email: string; agentConversationId?: string };
+  let jobs: CaptureJob[], capture: (job: CaptureJob) => Promise<any>, screens: ReturnType<typeof createScreens>, clock: number;
   const sockets: WebSocket[] = [];
   const user = (id: number) => db.prepare('SELECT * FROM users WHERE id=?').get(id) as UserRow;
   const make = () => createStageService({ db, dataDir: path.join(tmp, 'data'), relocated: { slug: 'shop', root: relocated } });
@@ -69,13 +73,18 @@ describe('live stage', () => {
       db, config: { dataDir: path.join(tmp, 'data') }, manager: { bus }, resolveIdentity: async () => identity,
       doppler: { get: () => null, secretEntries: () => [][Symbol.iterator]() },
     } as unknown as AppContext;
-    service = make();
+    service = make(); jobs = []; clock = Date.now(); screens = createScreens(() => clock);
+    capture = async (job) => {
+      const pages = 3, wanted = job.pages === 'all' ? [1, 2, 3] : [job.pages];
+      if (wanted[0]! > pages) throw new CaptureError('page_out_of_range', 'The card has 3 pages.');
+      return { pages, checks: [1, 2, 3].map((page) => ({ page, size: page === 2 ? 28 : 76, overflow: page === 3, missingPictures: 0 })), shots: wanted.map((page) => ({ page, png: Buffer.concat([PNG, Buffer.from([page])]) })), sheet: job.sheet ? Buffer.from('sheet') : null };
+    };
     who = { user: user(1) }; identity = { email: 'u1@test.invalid' };
     const files = createFileAccess(ctx, new SecretScrubber(ctx, path.join(tmp, 'home/env')), { login: path.join(tmp, 'home'), service: path.join(tmp, 'service') });
     const app = express();
-    app.use('/api/james', createJamesRouter(db, {} as JamesLink, () => KEY, undefined, undefined, undefined, createJamesStageRouter(service, files)));
+    app.use('/api/james', createJamesRouter(db, {} as JamesLink, () => KEY, undefined, undefined, undefined, createJamesStageRouter(service, files, screens, createScreenshots(async (job) => { jobs.push(job); return capture(job); }))));
     app.use((req, _res, next) => { Object.assign(req, { user: who.user, agentConversationId: who.agent, spareRunId: who.spare }); next(); });
-    app.use('/api/stage', createStageRouter(ctx, service));
+    app.use('/api/stage', createStageRouter(ctx, service, screens));
     server = createServer(app);
     attachWebSocket(server, ctx);
     await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
@@ -419,6 +428,119 @@ describe('live stage', () => {
       expect(imageType(Buffer.from('\0\0\0\x1cftypavif\0\0\0\0', 'latin1'))).toBe('image/avif');
       expect(imageType(Buffer.from('\0\0\0\x1cftypisom\0\0\0\0mp41', 'latin1'))).toBeNull();
       expect(imageType(Buffer.from('<svg xmlns'))).toBeNull();
+    });
+  });
+
+  describe('screenshots', () => {
+    const shot = async (query = '', { key = KEY, preview, headers = {} }: { key?: string; preview?: unknown; headers?: Record<string, string> } = {}) => {
+      const res = await fetch(`${base}/api/james/stage/${preview === undefined ? 'screenshot' : 'preview'}${query}`, { method: preview === undefined ? 'GET' : 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', ...headers }, ...(preview === undefined ? {} : { body: JSON.stringify(preview) }) });
+      const bytes = Buffer.from(await res.arrayBuffer());
+      return { status: res.status, headers: res.headers, bytes, json: () => JSON.parse(bytes.toString()) };
+    };
+    const report = (over = {}) => fetch(`${base}/api/stage/shown`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ screen: 'tv-screen-1', revision: 1, page: 2, pages: 3, width: 1920, height: 1080, display_width: 1920, display_height: 1080, fullscreen: true, ...over }) });
+    const card = { thread_id: A, title: 'Card', body: 'Text' };
+
+    it('needs the key and something on the stage', async () => {
+      expect((await shot('', { key: 'wrong' })).status).toBe(401);
+      expect((await shot('', { key: 'wrong', preview: card })).status).toBe(401);
+      const empty = await shot();
+      expect([empty.status, empty.json().error]).toEqual([409, 'nothing_on_stage']);
+      expect(jobs).toEqual([]);
+    });
+
+    it('shows the page the screen is on, and says so', async () => {
+      await post(card);
+      const assumed = await shot();
+      expect([assumed.status, assumed.headers.get('content-type'), assumed.bytes.at(-1)]).toEqual([200, 'image/png', 1]);
+      expect(assumed.bytes.subarray(0, 8)).toEqual(PNG.subarray(0, 8));
+      const head = (r: typeof assumed) => ['revision', 'page', 'pages', 'page-source', 'size', 'preview'].map((h) => r.headers.get(`x-stage-${h}`));
+      expect(head(assumed)).toEqual(['1', '1', '3', 'assumed', '1920x1080', 'false']);
+      expect(assumed.headers.get('x-stage-warnings')).toBe('tv_not_reporting,several_pages,small_text:2,overflow:3');
+      expect((await report()).status).toBe(200);
+      clock += 5_000;
+      const followed = await shot('?format=json');
+      expect(followed.json()).toMatchObject({ ok: true, revision: 1, page: 2, pages: 3, page_source: 'tv', tv: { page: 2, seconds_ago: 5, fullscreen: true }, images: [{ page: 2, width: 1920 }], page_checks: [{ page: 1, text_size: 76 }, { overflow: false }, { overflow: true }] });
+      expect(Buffer.from(followed.json().images[0].png_base64, 'base64').at(-1)).toBe(2);
+      // A new card starts on page one, until the screen says otherwise.
+      await post({ title: 'Next' });
+      expect((await shot('?format=json')).json()).toMatchObject({ page: 1, page_source: 'assumed', warnings: expect.arrayContaining([expect.objectContaining({ code: 'tv_behind' })]) });
+      clock += 200_000;
+      expect((await shot('?format=json')).json().tv).toBeNull();
+    });
+
+    it('takes a page, all pages, another size and the size of the screen', async () => {
+      await post(card);
+      expect((await shot('?page=3')).headers.get('x-stage-page-source')).toBe('requested');
+      expect(await shot('?page=4').then((r) => [r.status, r.json().error, r.json().field])).toEqual([404, 'page_out_of_range', 'page']);
+      expect((await shot('?all_pages=1')).bytes.toString()).toBe('sheet');
+      expect((await shot('?all_pages=1', { headers: { accept: 'application/json' } })).json()).toMatchObject({ page: null, images: [{ page: 1 }, { page: 2 }, { page: 3 }] });
+      await shot('?width=1180&height=820');
+      expect(jobs.at(-1)).toMatchObject({ width: 1180, height: 820, pages: 1 });
+      expect((await shot('?size=tv')).json().error).toBe('tv_not_reporting');
+      await report({ screen: 'a-phone-01', display_width: 390, display_height: 844, width: 390, height: 700, page: 3 });
+      await report({ width: 1920, height: 950, fullscreen: false });
+      const tv = (await shot('?size=tv&format=json')).json();
+      expect(tv).toMatchObject({ width: 1920, height: 950, page: 2, screens: 2 });
+      expect(tv.warnings).toContainEqual(expect.objectContaining({ code: 'tv_size', message: expect.stringContaining('1920x950, not full screen') }));
+      for (const [query, field] of [['?page=0', 'page'], ['?page=x', 'page'], ['?width=100&height=800', 'width'], ['?width=5000&height=800', 'width'], ['?width=800', 'height'], ['?page=1&all_pages=1', 'page'], ['?size=big', 'size'], ['?nope=1', 'nope'], ['?format=gif', 'format']]) {
+        expect(await shot(query).then((r) => [r.status, r.json().error, r.json().field]), query).toEqual([400, 'invalid_query', field]);
+      }
+    });
+
+    it('previews an update without making it', async () => {
+      await post({ ...card, live_activity: 'Working' });
+      const owner = new WebSocket(`${base.replace('http', 'ws')}/ws`); sockets.push(owner);
+      const frames: string[] = [];
+      owner.on('message', (data) => frames.push(String(data)));
+      await new Promise<void>((resolve) => owner.once('open', () => resolve()));
+      const dump = () => JSON.stringify([db.prepare('SELECT * FROM stage_state').all(), db.prepare('SELECT * FROM stage_briefs').all()]);
+      const before = dump();
+      const same = await shot('?format=json', { preview: { body: '**New** text' } });
+      expect(same.json()).toMatchObject({ preview: true, revision: 1, title: 'Card', page: 1, page_source: 'assumed', pages: 3 });
+      expect(same.json().warnings.map((w: any) => w.code)).not.toContain('tv_not_reporting');
+      expect(jobs.at(-1)!.view).toMatchObject({ focus: { title: 'Card', body: '**New** text' }, live_activity: { text: 'Working' } });
+      expect((await shot('', { preview: { thread_id: B, title: 'Other', html: '<b>Bold</b><script>x</script>' }, headers: { 'idempotency-key': 'preview-0001' } })).status).toBe(200);
+      expect(jobs.at(-1)!.view.focus).toMatchObject({ thread_id: B, title: 'Other', body: '**Bold**' });
+      expect(await shot('', { preview: { layout: 'nope' } }).then((r) => [r.status, r.json().field])).toEqual([400, 'layout']);
+      expect((await shot('', { preview: { thread_id: 'dddddddd', title: 'x' } })).status).toBe(404);
+      expect((await shot('', { preview: { title: null, body: null } })).json().error).toBe('nothing_on_stage');
+      expect((await shot('', { preview: { body: 'x'.repeat(600_000) } })).status).toBe(413);
+      expect(dump()).toBe(before);
+      expect(db.prepare("SELECT COUNT(*) AS n FROM james_idempotency WHERE key = 'preview-0001'").get()).toEqual({ n: 0 });
+      owner.send('{"kind":"ping"}');
+      await expect.poll(() => frames.some((f) => f.includes('pong'))).toBe(true);
+      expect(frames.join()).not.toContain('stage_updated');
+    });
+
+    it('takes one at a time, keeps a picture for half a minute and names failures', async () => {
+      await post(card);
+      let open: () => void = () => undefined; let live = 0, most = 0;
+      const gate = new Promise<void>((r) => { open = r; });
+      const real = capture;
+      capture = async (job) => { most = Math.max(most, ++live); await gate; live--; return real(job); };
+      const many = [1, 2, 3].flatMap((page) => [shot(`?page=${page}`), shot(`?width=800&height=600&page=${page}`)]);
+      let refused = 0;
+      for (const one of many) void one.then((r) => { if (r.status === 429) refused++; });
+      await expect.poll(() => refused).toBe(2);
+      open();
+      const done = await Promise.all(many);
+      expect(most).toBe(1);
+      expect(done.map((r) => r.status).sort()).toEqual([200, 200, 200, 200, 429, 429]);
+      const taken = jobs.length;
+      capture = async () => { throw new CaptureError('render_timeout', 'Too slow.'); };
+      expect(await shot('?width=801&height=600').then((r) => [r.status, r.json().error])).toEqual([504, 'render_timeout']);
+      capture = async () => { throw new CaptureError('render_failed', 'Chrome stopped.'); };
+      expect((await shot('?width=802&height=600')).status).toBe(502);
+      expect(jobs).toHaveLength(taken + 2);
+    });
+
+    it('takes reports only from the owner in person', async () => {
+      await post(card);
+      for (const other of [{ user: user(2) }, { user: user(3) }, { user: user(1), agent: B }, { user: user(1), spare: 'run' }]) { who = other; expect((await report()).status).toBe(403); }
+      who = { user: user(1) };
+      expect((await report({ page: 0 })).status).toBe(400);
+      expect((await report({ screen: '<b>' })).status).toBe(400);
+      expect((await shot('?format=json')).json().tv).toBeNull();
     });
   });
 

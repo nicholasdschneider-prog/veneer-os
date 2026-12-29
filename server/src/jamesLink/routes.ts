@@ -125,7 +125,7 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
   const auth = jamesAuth(getSecret);
   // The owner gateway has its own body sizes, idempotency rules and log.
   if (ui) router.use('/ui', auth, ui);
-  if (stage) router.post('/stage', auth, ...stageBody, (_req: Request, _res: Response, next: NextFunction) => next());
+  if (stage) router.post(['/stage', '/stage/preview'], auth, ...stageBody, (_req: Request, _res: Response, next: NextFunction) => next());
   router.use(auth);
   router.use(...jamesBody);
   router.use(idempotency(db));

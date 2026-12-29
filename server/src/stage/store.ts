@@ -96,41 +96,46 @@ export function createStageStore(db: Database.Database, now: () => number = Date
     return row ? { stored: JSON.parse(row.brief_json) as StoredBrief, updatedMs: row.updated_ms } : null;
   };
 
-  /** `resolve` turns the thread_id James sent into a chat id, or null when there is none. */
-  function update(body: StageUpdate, resolve: (id: string) => string | null): string {
+  /** What an update would save and show. Writes nothing; `resolve` turns the thread_id James sent into a chat id, or null when there is none. */
+  function plan(body: StageUpdate, resolve: (id: string) => string | null) {
     body = prepare(body);
     const table = body.table ? normalizeTable(body.table) : body.table;
+    const before = state();
+    const id = body.thread_id ? resolve(body.thread_id) : before?.conversation_id ?? null;
+    if (!id) {
+      throw body.thread_id
+        ? new StageRefusal(404, 'thread_not_found', 'No thread has that id.')
+        : new StageRefusal(400, 'thread_id_required', 'thread_id is required: no project is on the stage yet.', 'thread_id');
+    }
+    const stored = brief(id)?.stored;
+    const next: StoredBrief = { ...(stored ?? { auto_load_from_thread: true }) };
+    next.focus = nextFocus(body, presentation(stored), table);
+    if (body.view === 'full' || body.catches !== undefined || body.spec_markdown !== undefined) {
+      const sent: Record<string, unknown> = { ...body, table };
+      for (const field of FIELDS) {
+        if (sent[field] === undefined) continue;
+        if (sent[field] === null) delete next[field];
+        else Object.assign(next, { [field]: sent[field] });
+      }
+    }
+    if (body.auto_load_from_thread !== undefined) next.auto_load_from_thread = body.auto_load_from_thread;
+    const at = now();
+    // What James is doing now belongs to the screen: it does not follow him to another project.
+    // Nor to a new focused card, which shows only what came with it.
+    const newCard = Boolean(body.title);
+    const keep = body.live_activity === undefined && before?.conversation_id === id && !newCard;
+    const activity = keep ? before.live_activity : body.live_activity || null;
+    const activityMs = keep ? before.live_activity_ms : activity ? at : null;
+    return { id, next, at, before, activity, activityMs };
+  }
+
+  function update(body: StageUpdate, resolve: (id: string) => string | null): string {
     const saved = db.transaction(() => {
-      const before = state();
-      const id = body.thread_id ? resolve(body.thread_id) : before?.conversation_id ?? null;
-      if (!id) {
-        throw body.thread_id
-          ? new StageRefusal(404, 'thread_not_found', 'No thread has that id.')
-          : new StageRefusal(400, 'thread_id_required', 'thread_id is required: no project is on the stage yet.', 'thread_id');
-      }
-      const stored = brief(id)?.stored;
-      const next: StoredBrief = { ...(stored ?? { auto_load_from_thread: true }) };
-      next.focus = nextFocus(body, presentation(stored), table);
-      if (body.view === 'full' || body.catches !== undefined || body.spec_markdown !== undefined) {
-        const sent: Record<string, unknown> = { ...body, table };
-        for (const field of FIELDS) {
-          if (sent[field] === undefined) continue;
-          if (sent[field] === null) delete next[field];
-          else Object.assign(next, { [field]: sent[field] });
-        }
-      }
-      if (body.auto_load_from_thread !== undefined) next.auto_load_from_thread = body.auto_load_from_thread;
-      const at = now();
+      const { id, next, at, before, activity, activityMs } = plan(body, resolve);
       db.prepare(
         `INSERT INTO stage_briefs (conversation_id, brief_json, created_ms, updated_ms) VALUES (?, ?, ?, ?)
          ON CONFLICT(conversation_id) DO UPDATE SET brief_json = excluded.brief_json, updated_ms = excluded.updated_ms`,
       ).run(id, JSON.stringify(next), at, at);
-      // What James is doing now belongs to the screen: it does not follow him to another project.
-      // Nor to a new focused card, which shows only what came with it.
-      const newCard = Boolean(body.title);
-      const keep = body.live_activity === undefined && before?.conversation_id === id && !newCard;
-      const activity = keep ? before.live_activity : body.live_activity || null;
-      const activityMs = keep ? before.live_activity_ms : activity ? at : null;
       const revision = (before?.revision ?? 0) + 1;
       db.prepare(
         `INSERT INTO stage_state (id, conversation_id, live_activity, live_activity_ms, revision, updated_ms) VALUES (1, ?, ?, ?, ?, ?)
@@ -142,5 +147,5 @@ export function createStageStore(db: Database.Database, now: () => number = Date
     emitStageChange(saved.revision, saved.id);
     return saved.id;
   }
-  return { state, brief, update };
+  return { state, brief, plan, update };
 }

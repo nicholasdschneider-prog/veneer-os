@@ -41,8 +41,8 @@ function measure(box: HTMLElement, items: Block[], narrow: boolean): Page[] {
   }, box.clientHeight - 2, narrow ? 40 : 28);
 }
 
-type Props = { focus: StageFocus; activity: StageView['live_activity']; reconnecting: boolean };
-export function FocusView({ focus, activity, reconnecting }: Props) {
+type Props = { focus: StageFocus; activity: StageView['live_activity']; reconnecting: boolean; onPage?: (page: number, pages: number) => void };
+export function FocusView({ focus, activity, reconnecting, onPage }: Props) {
   const box = useRef<HTMLDivElement>(null);
   const [index, setIndex] = useState(0);
   const [pages, setPages] = useState<Page[]>([]);
@@ -93,7 +93,11 @@ export function FocusView({ focus, activity, reconnecting }: Props) {
     if (pages.length > 1) document.addEventListener('keydown', key);
     return () => document.removeEventListener('keydown', key);
   }, [pages.length]);
-  return <main className="talk" data-layout={focus.layout} data-only={!items.length}>
+  // Zero until the text is fitted; a slide with only a title has one page.
+  const count = items.length ? pages.length : 1;
+  useEffect(() => { if (count) onPage?.(index + 1, count); }, [index, count, onPage]);
+  // The page, page count and size are read by server/src/stage/capture.ts.
+  return <main className="talk" data-layout={focus.layout} data-only={!items.length} data-page={index + 1} data-pages={count || undefined} data-size={page?.size}>
     <header>
       {focus.section_label && <div className="talk-label"><Words text={focus.section_label} /></div>}
       {focus.title && <h1><Words text={focus.title} /></h1>}

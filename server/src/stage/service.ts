@@ -225,8 +225,7 @@ export function createStageService(deps: StageDeps) {
   }
 
   /** Reads nothing from the thread, its files or its cards: only what James sent for the card. */
-  async function composeFocus(id: string, reader?: StageReader): Promise<StageFocus | null> {
-    const saved = store.brief(id);
+  async function composeFocus(id: string, saved: { stored: StoredBrief; updatedMs: number } | null, reader?: StageReader): Promise<StageFocus | null> {
     if (!saved) return null;
     const focus = presentation(saved.stored);
     if (!hasPresentation(focus)) return null;
@@ -250,7 +249,7 @@ export function createStageService(deps: StageDeps) {
     async view(reader?: StageReader): Promise<StageView> {
       const state = store.state();
       const id = state?.conversation_id ? resolve(state.conversation_id) : null;
-      const focus = id ? await composeFocus(id, reader) : null;
+      const focus = id ? await composeFocus(id, store.brief(id), reader) : null;
       return {
         ok: true,
         revision: state?.revision ?? 0,
@@ -258,6 +257,15 @@ export function createStageService(deps: StageDeps) {
         live_activity: id && state?.live_activity ? { text: state.live_activity, at: iso(state.live_activity_ms ?? state.updated_ms) } : null,
         brief: null,
         focus,
+      };
+    },
+    /** The view as it would be after this update. Saves nothing and tells no screen; `revision` stays the one on the stage. */
+    async preview(body: StageUpdate, reader?: StageReader): Promise<StageView> {
+      const { id, next, at, activity, activityMs } = store.plan(body, resolve);
+      return {
+        ok: true, revision: store.state()?.revision ?? 0, updated_at: iso(at),
+        live_activity: activity ? { text: activity, at: iso(activityMs ?? at) } : null,
+        brief: null, focus: await composeFocus(id, { stored: next, updatedMs: at }, reader),
       };
     },
     async brief(idOrPrefix: string, reader?: StageReader): Promise<BriefView | null> {

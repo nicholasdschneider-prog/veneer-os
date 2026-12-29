@@ -17,8 +17,11 @@ Both are for the owner's login only and have no navigation (`web/src/screens/Liv
 |---|---|---|
 | `POST /api/james/stage` | James (bearer key) | put up or change a presentation and return the stage |
 | `GET /api/james/stage` | James | what the stage shows |
+| `GET /api/james/stage/screenshot` | James | a PNG of it, see Screenshots |
+| `POST /api/james/stage/preview` | James | a PNG of what an update would show; changes nothing |
 | `GET /api/james/brief/:thread_id` | James | one thread's brief, on the stage or not |
 | `GET /api/stage` | Nick, signed in | `StageView` |
+| `POST /api/stage/shown` | Nick's page | which page it is on, and the size of the screen |
 | `GET /api/stage/brief/:thread_id` | Nick | `BriefView`; reading saves nothing |
 | `GET /api/stage/asset/:thread_id?path=&from=` | Nick | one picture; `from` is the document it is relative to |
 
@@ -64,6 +67,26 @@ Activity also clears when you switch projects.
   does not fit at 28 continues on further pages; `---` always starts one. Tap the arrows or use
   left/right, Page Up/Down or Space. No automatic advance. The first click or ordinary key requests
   fullscreen where supported. After Esc, press F. Reduced motion disables the transition.
+
+## Screenshots
+
+So that James sees the slide himself instead of asking Nick for a photo (build #1472). Parameters, headers, the JSON form
+and warning codes are in `GET /api/james/docs`.
+
+- `capture.ts` opens the built app at `#/stage` in a private headless Chrome with an empty temporary profile. **It does not
+  sign in and there is no bypass:** every request is answered in the process. `/api/stage` is the view the route
+  computed for James, files come from `web/dist`, the card's own pictures go through the same checks as the asset route, and
+  only https pictures named on the card are fetched, with the address checked and pinned at every redirect. Everything
+  else fails; the browser itself has no network.
+- The page tells the capture where it is through `data-page`, `data-pages` and `data-size` on `.talk`
+  (`FocusView.tsx`). Keep them when changing the page.
+- `/stage` reports its page, revision and size on change and every minute while visible (`useShownReport.ts`,
+  `screens.ts`; memory only). The biggest display counts as the TV. After 2.5 minutes without a report, or for a new
+  revision, page 1 is assumed and the answer says so.
+- One Chrome at a time, three waiting, 40 seconds at most. Chrome, its crash handler and the profile
+  (`/tmp/veneer-stage-shots`) are removed after every picture, and leftovers on the first one after a restart. A picture is
+  reused for 30 seconds.
+- The picture is what the page should look like. It cannot show the TV's picture settings, zoom or a frozen browser.
 
 ## Privacy and saved projects
 

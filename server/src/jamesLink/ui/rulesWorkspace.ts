@@ -187,6 +187,7 @@ export const WORKSPACE_RULES: UiRuleSet = {
     { method: 'POST', path: '/call-hud/search', reason: CALL_RECORDS },
     { method: 'POST', path: '/call-hud/ask', reason: CALL_RECORDS },
     { method: 'GET', path: '/stage/', reason: STAGE, instead: 'GET /api/james/stage' },
+    { method: 'POST', path: '/stage/shown', reason: STAGE, instead: 'GET /api/james/stage/screenshot shows what the screen shows' },
     { method: 'GET', path: '/stage/brief/:id', reason: STAGE, instead: 'GET /api/james/brief/{thread_id}' },
     { method: 'GET', path: '/stage/asset/:threadId', reason: STAGE, instead: 'GET /api/james/brief/{thread_id} names the pictures and GET /ui/files/list shows their folder' },
     { method: 'GET', path: '/connections/', reason: `${COMMAND_MCP} ${PHASE_3}` },
