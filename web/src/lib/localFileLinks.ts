@@ -24,7 +24,7 @@ export function encodeLocalFileLinkTargets(markdown: string): string {
 
 // Same roots artifacts.ts accepts for same-origin path links; a bare span
 // like `/Users/x/report.md` should open exactly like [report.md](/Users/x/report.md).
-const CODE_PATH_ROOT_RE = /^(?:file:\/\/\/|~\/|\/(?:Users|home|root|tmp|private|var|opt|srv|mnt|data|workspaces?)\/)/;
+const CODE_PATH_ROOT_RE = /^(?:file:\/\/\/|~\/|\/(?:Users|Volumes|home|root|tmp|private|var|opt|srv|mnt|data|workspaces?)\/)/;
 // Characters that mean the span is a shell fragment, glob, or several tokens,
 // not one file path: `/Users/x/run.py --flag`, `/tmp/*.log`, `a | b`.
 const CODE_PATH_REJECT_RE = /[\r\n\t|<>*?"'`$;&]|\s-|\s\//;

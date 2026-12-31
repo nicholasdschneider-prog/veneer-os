@@ -59,6 +59,7 @@ import { createFilesRouter } from './files.js';
 import { createGeneratedFilesRouter } from './generatedFiles.js';
 import { ensureFileSyncBackfill, listGeneratedFiles } from '../files/generatedFiles.js';
 import { artifactKind } from '../files/artifactKind.js';
+import { resolveChatFileLinks } from '../files/chatFileLinks.js';
 import { sessionFileViews, type SessionFileView } from '../files/sessionFileViews.js';
 import { miniAppUrl } from '../miniApps/cloudflare.js';
 import { inlineContentSecurityPolicy, inlineContentType } from './inlineContentType.js';
@@ -284,6 +285,7 @@ const AssistantPatchSchema = z
       message: 'At least one field required',
     },
   );
+const FileLinksSchema = z.object({ targets: z.array(z.string().min(1).max(8_192)).min(1).max(100) });
 const MessageSchema = z.object({ text: z.string().trim().min(1).max(100_000), queueOnly: z.boolean().optional() });
 const WakeupKeySchema = z.string().trim().min(1).max(80).regex(/^[a-zA-Z0-9._:-]+$/);
 const ScheduleWakeupSchema = z
@@ -3072,6 +3074,19 @@ export function createApiRouter(ctx: AppContext): Router {
     } catch (err) {
       res.status(500).json({ ok: false, error: (err as Error).message });
     }
+  });
+
+  // Match file links written in this chat to registered files the caller may
+  // already download by id. Read-only; a POST because one chat can hold many.
+  router.post('/conversations/:id/file-links', (req, res) => {
+    const row = conversationFor(req, res);
+    if (!row) return;
+    const body = FileLinksSchema.safeParse(req.body);
+    if (!body.success) {
+      res.status(400).json({ ok: false, error: 'Invalid file links' });
+      return;
+    }
+    res.json({ ok: true, links: resolveChatFileLinks(ctx, req.user!, row, body.data.targets, req.agentConversationId) });
   });
 
   // Content of ONE detected session file: ?download=1 streams it as an

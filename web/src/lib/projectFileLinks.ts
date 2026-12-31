@@ -8,7 +8,7 @@ export interface ProjectFileLinkIntent {
 const LOCATION_RE = /(?::\d+(?::\d+)?|#L\d+(?:C\d+)?)$/i;
 const SCHEME_RE = /^[a-z][a-z\d+.-]*:/i;
 const SPECIAL_PATH_RE = /^\/(?:api|desktop|p|tools)(?:\/|$)/;
-const EXPLICIT_ABSOLUTE_RE = /^\/(?:Users|home|root|tmp|private|var|opt|srv|mnt|data|workspaces?)(?:\/|$)/;
+const EXPLICIT_ABSOLUTE_RE = /^\/(?:Users|Volumes|home|root|tmp|private|var|opt|srv|mnt|data|workspaces?)(?:\/|$)/;
 
 /** Decide which ordinary markdown links are worth resolving as project files. */
 export function projectFileLinkIntent(rawHref: string): ProjectFileLinkIntent | null {

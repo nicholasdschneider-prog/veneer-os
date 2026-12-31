@@ -154,6 +154,7 @@ export const CORE_RULES: UiRuleSet = {
     { method: 'GET', path: '/system/usage', area: 'usage', summary: 'This Mac\'s current load.' },
   ],
   deny: [
+    { method: 'POST', path: '/conversations/:id/file-links', reason: 'Only the chat screen uses this, to turn file links in messages into download links.', instead: 'GET /ui/conversations/:id/artifacts' },
     // Speaking as Nick, raw output, bot-only routes
     { method: 'POST', path: '/conversations', reason: AS_NICK, instead: 'POST /threads' },
     { method: 'POST', path: '/conversations/:id/messages', reason: AS_NICK, instead: REPLY },

@@ -110,6 +110,7 @@ import type {
 import { newestQueueSnapshot, pendingSendsForDisplay, type OrderedQueueSnapshot } from '../lib/queueSnapshots';
 import { Markdown, MarkdownImageSourcesContext } from '../components/Markdown';
 import { chatImageSources } from '../lib/chatImageSources';
+import { fileLinkError, sessionFileForPath, useChatFileLinks } from '../lib/chatFileLinks';
 import { CreatorAvatar } from '@/components/CreatorAvatar';
 import { ProviderIcon } from '@/components/ProviderIcon';
 import { QueuedMessageRow, SteeredMessageRow } from '@/components/chat/QueuedPeek';
@@ -2129,9 +2130,11 @@ export function Chat({
   // is still unknown is dropped — a dead new tab is worse than a no-op.
   const openLocalPath = useCallback(
     async (localPath: string): Promise<boolean> => {
-      const current = sessionFiles.find((f) => artifactPathKey(f.path) === artifactPathKey(localPath));
+      const current = sessionFileForPath(localPath, sessionFiles);
       if (current) {
-        setPreviewFile(current);
+        const known = artifacts.find((a) => a.type === 'file' && a.path === current.path);
+        if (known) onOpenArtifact(known);
+        else setPreviewFile(current);
         return true;
       }
       const [refreshedArtifacts, refreshedFiles] = await Promise.all([
@@ -2147,14 +2150,16 @@ export function Chat({
         onOpenArtifact(artifact);
         return true;
       }
-      const file = refreshedFiles.find((f) => artifactPathKey(f.path) === artifactPathKey(localPath));
+      const file = sessionFileForPath(localPath, refreshedFiles);
       if (file) {
-        setPreviewFile(file);
+        const known = refreshedArtifacts.find((a) => a.type === 'file' && a.path === file.path);
+        if (known) onOpenArtifact(known);
+        else setPreviewFile(file);
         return true;
       }
       return false;
     },
-    [conversationId, onOpenArtifact, onRefreshArtifacts, sessionFiles],
+    [artifacts, conversationId, onOpenArtifact, onRefreshArtifacts, sessionFiles],
   );
 
   const openBrowserLink = useCallback((href: string) => {
@@ -2162,8 +2167,32 @@ export function Chat({
     if (opened) opened.opener = null;
   }, []);
 
-  const openProjectFileLink = useCallback(async (intent: ProjectFileLinkIntent, fallbackHref: string) => {
+  // Completed messages get the registered file's own link in place of a path on
+  // this Mac, so opening, copying and long-pressing all use the working URL.
+  useChatFileLinks({ rootRef: screenRef, conversationId, enabled: !isNew && !working, revision: [items, sessionFiles, artifacts] });
+
+  // Last resort for a file link: the registered copy, if this user may open it.
+  const openRegisteredFile = useCallback(async (target: string, anchor: HTMLAnchorElement): Promise<boolean> => {
+    const link = await api.conversationFileLinks(conversationId, [target]).then((r) => r.links[target], () => null);
+    if (!link) return false;
+    const known = artifacts.find((item) => item.type === 'file' && item.id === link.id);
+    if (known) {
+      onOpenArtifact(known);
+      return true;
+    }
+    const href = api.generatedFileDownloadUrl(link.id, { name: link.name });
+    anchor.setAttribute('href', href);
+    // Phones may block a new tab this long after the tap; the link itself works now.
+    const opened = window.open(href, '_blank');
+    if (opened) opened.opener = null;
+    else onToast('The file is ready. Tap the link again to open it.');
+    return true;
+  }, [artifacts, conversationId, onOpenArtifact, onToast]);
+
+  const openProjectFileLink = useCallback(async (intent: ProjectFileLinkIntent, anchor: HTMLAnchorElement) => {
+    const fallbackHref = anchor.href;
     if (!projectId) {
+      if (await openRegisteredFile(intent.target, anchor)) return;
       if (intent.explicit) onToast("This chat isn't in a project, so Veneer can't locate that file.");
       else openBrowserLink(fallbackHref);
       return;
@@ -2194,10 +2223,11 @@ export function Chat({
         ...(file.column ? { column: file.column } : {}),
       });
     } catch (err) {
-      if (intent.explicit) onToast(`Couldn't open that file: ${(err as Error).message}`);
+      if (await openRegisteredFile(intent.target, anchor)) return;
+      if (intent.explicit) onToast(fileLinkError(err));
       else openBrowserLink(fallbackHref);
     }
-  }, [artifacts, onOpenArtifact, onOpenProjectFile, onToast, openBrowserLink, projectId, sessionFiles]);
+  }, [artifacts, onOpenArtifact, onOpenProjectFile, onToast, openBrowserLink, openRegisteredFile, projectId, sessionFiles]);
 
   // Markdown is sanitized HTML and completed turns are frozen to static HTML,
   // so transcript links use one delegated handler shared by both render paths.
@@ -2264,6 +2294,13 @@ export function Chat({
         onOpenArtifact(artifact);
         return;
       }
+      // A replaced link in a chat window without an artifact list (pop-out, desk).
+      const writtenPath = anchor.dataset.writtenPath && localPathForHref(anchor.dataset.writtenPath);
+      const writtenFile = writtenPath ? sessionFileForPath(writtenPath, sessionFiles) : undefined;
+      if (writtenFile) {
+        setPreviewFile(writtenFile);
+        return;
+      }
       const rawHref = anchor.getAttribute('href') ?? anchor.href;
       const projectIntent = projectFileLinkIntent(rawHref);
       // Existing deliverables keep their rich preview. If no registry owns an
@@ -2271,12 +2308,12 @@ export function Chat({
       const localPath = localPathForHref(anchor.href);
       if (localPath) {
         void openLocalPath(localPath).then((handled) => {
-          if (!handled && projectIntent) void openProjectFileLink(projectIntent, anchor.href);
+          if (!handled && projectIntent) void openProjectFileLink(projectIntent, anchor);
         });
         return;
       }
       if (projectIntent) {
-        void openProjectFileLink(projectIntent, anchor.href);
+        void openProjectFileLink(projectIntent, anchor);
         return;
       }
       const mobileGmailLink = mobileGmailLinkFor(anchor.href, navigator);
@@ -2286,7 +2323,7 @@ export function Chat({
       }
       openBrowserLink(anchor.href);
     },
-    [artifacts, onNavigate, onOpenArtifact, onOpenCitations, openBrowserLink, openLocalPath, openProjectFileLink, showDesktop, canSend, conversationId, onToast, listenToMessage, liveVoice.pinnedId, selectReply],
+    [artifacts, onNavigate, onOpenArtifact, onOpenCitations, openBrowserLink, openLocalPath, openProjectFileLink, showDesktop, canSend, conversationId, onToast, listenToMessage, liveVoice.pinnedId, selectReply, sessionFiles],
   );
 
   useEffect(()=>{

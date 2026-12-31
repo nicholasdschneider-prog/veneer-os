@@ -28,7 +28,7 @@ import type {
   VeneerBrowserSession,
   WorkspaceNavigation,
 } from './types';
-import type { Artifact } from './artifacts';
+import type { Artifact, FileArtifact } from './artifacts';
 import { toPendingWakeups, type WakeupRow } from './wakeups';
 
 const codexAccountListeners = new Set<() => void>();
@@ -389,6 +389,12 @@ export const api = {
   conversationFiles: (id: string) => requestJson<{ files: SessionFile[] }>(`/api/conversations/${id}/files`),
   conversationArtifacts: (id: string) =>
     requestJson<{ artifacts: Artifact[] }>(`/api/conversations/${id}/artifacts`),
+  // Which written file links point at registered files this user may open.
+  conversationFileLinks: (id: string, targets: string[]) =>
+    requestJson<{ links: Record<string, ChatFileLink | null> }>(`/api/conversations/${id}/file-links`, {
+      method: 'POST',
+      body: JSON.stringify({ targets }),
+    }),
   conversationFilePreview: (id: string, filePath: string) =>
     requestJson<{ file: SessionFile; content?: string; truncated?: boolean; binary?: boolean }>(
       `/api/conversations/${id}/files/content?path=${encodeURIComponent(filePath)}`,
@@ -1376,6 +1382,8 @@ export interface GeneratedFile {
 }
 
 /** A file the agent created in a chat, detected from the session transcript. */
+export type ChatFileLink = FileArtifact & { replaceLink: boolean };
+
 export interface SessionFile {
   name: string;
   path: string;

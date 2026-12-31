@@ -176,7 +176,7 @@ function decode(value: string): string {
 // link deliverables by absolute path; markdown resolves those against this
 // origin, so they arrive as same-origin URLs whose pathname is the file path.
 // None of these collide with an app route.
-const LOCAL_PATH_RE = /^\/(?:Users|home|root|tmp|private|var|opt|srv|mnt|data|workspaces?)\//;
+const LOCAL_PATH_RE = /^\/(?:Users|Volumes|home|root|tmp|private|var|opt|srv|mnt|data|workspaces?)\//;
 
 /**
  * The local absolute file path a transcript link points at, or null when the
