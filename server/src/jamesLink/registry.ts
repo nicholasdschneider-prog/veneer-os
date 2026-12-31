@@ -35,6 +35,8 @@ export interface ThreadRow {
   james_pending_since?: string | null;
   james_answer_turn_id?: string | null;
   conversation_archived: number;
+  /** Bot coordination, lane, task or helper chat, or an automation run: not a conversation a person reads. */
+  background?: number;
   project_id: string | null;
   project_name: string | null;
   project_slug: string | null;
@@ -89,6 +91,7 @@ export function excerpt(text: string, max = EXCERPT_MAX): string {
 
 const THREAD_SELECT = `
   SELECT t.*, c.title AS title, c.archived AS conversation_archived,
+         (c.side_chat_of IS NOT NULL OR c.channel = 'automation') AS background,
          c.project_id AS project_id, p.name AS project_name, p.slug AS project_slug,
          c.folder_id AS folder_id, f.name AS folder_name
     FROM james_threads t JOIN conversations c ON c.id = t.conversation_id
@@ -257,6 +260,8 @@ export interface ListFilter {
   followed?: boolean;
   /** started_by=james OR followed. */
   james?: boolean;
+  /** true: only background chats; false: only real conversations. */
+  background?: boolean;
   q?: string;
   limit?: number;
   offset?: number;
@@ -270,10 +275,11 @@ export function listThreads(db: Database.Database, filter: ListFilter): { total:
     where.push(`t.status IN (${filter.statuses.map(() => '?').join(',')})`);
     params.push(...filter.statuses);
   } else {
-    where.push("t.status <> 'archived'");
+    where.push('c.archived = 0');
   }
   if (filter.followed !== undefined) { where.push('t.followed = ?'); params.push(filter.followed ? 1 : 0); }
   if (filter.james) where.push("(t.started_by = 'james' OR t.followed = 1)");
+  if (filter.background !== undefined) where.push(filter.background ? "(c.side_chat_of IS NOT NULL OR c.channel = 'automation')" : "(c.side_chat_of IS NULL AND c.channel <> 'automation')");
   if (filter.q) { where.push('(c.title LIKE ? OR t.conversation_id LIKE ?)'); params.push(`%${filter.q}%`, `${filter.q}%`); }
   const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
   const total = (db.prepare(`SELECT COUNT(*) AS n FROM james_threads t JOIN conversations c ON c.id = t.conversation_id ${clause}`).get(...params) as { n: number }).n;

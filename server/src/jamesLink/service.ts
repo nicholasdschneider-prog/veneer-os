@@ -9,7 +9,8 @@ import { FolderError, setConversationFolder } from '../conversations/folders.js'
 import { pruneIdempotency } from './idempotency.js';
 import { classifyCheckTurn, openDecisions, threadContext, type CheckInfo, type CheckTurn } from './checks.js';
 import { ApprovedActions, type ApprovedActionInput } from './approvedActions.js';
-import { capExempt, COALESCE_MS, DAILY_PUSH_CAP, FAST_COALESCE_MS, isDuplicate, pushEligibility, sha, type GateEvent, type GateResult } from './pushGate.js';
+import { linkedPaths, nickCard, saveOutcome, takeOutcome, type Outcome, type OutcomeAttachment } from './outcomes.js';
+import { capExempt, COALESCE_MS, DAILY_PUSH_CAP, FAST_COALESCE_MS, isDuplicate, pushEligibility, sha, type GateEvent, type GateResult, type ReportCategory } from './pushGate.js';
 import { syncDecisionCards, type CardEvent } from './decisionCards.js';
 import { decisionBrief } from '../brockRelay/relay.js';
 import type { Decision } from '../bots/service.js';
@@ -48,6 +49,15 @@ const INBOX_MAX = 200;
 /** Per-event excerpt cap inside the digest, so a day of deferred pushes stays readable. */
 const DIGEST_EXCERPT_MAX = 600;
 const DIGEST_MAX_PUSHES = 150;
+/** A reply longer than this is cut in the push; the thread has all of it. */
+const ITEM_TEXT_MAX = 12_000;
+const NEXT_STEP: Record<string, string> = {
+  decision_for_nick: 'Send nick_handoff.message to Nick, then record his exact words with answer.',
+  question_for_james: 'Answer with reply. Take it to Nick only if it is a decision, money or policy.',
+  final_result: 'Read the result. Close the thread if nothing is left, or reply with the next step.',
+  update: 'The bot did not mark this message. Act only if it asks for you or Nick; the work continues on its own.',
+  failure: 'Check that a fix is underway; reply with direction if it is not.',
+};
 /** Most recent lines per inbox kind in the digest email. */
 const DIGEST_KIND_LINES = 8;
 export const EMAIL_COMMAND_SENDERS = ['nicks@mail.grokbot.com', 'nick@elkhartrvparts.com'];
@@ -79,6 +89,10 @@ export interface JamesLinkDeps {
   stopBrowser?(conversationId: string): Promise<unknown>;
   /** Show an already saved notice live in an open chat; starts no turn. */
   showNotice?(conversationId: string, notice: ConversationEvent): void;
+  /** A file James may be offered (name and size), or null when it is missing or off limits by path. */
+  fileInfo?(path: string): { name: string; size: number } | null;
+  /** Why James may not open this file, after looking inside it, or null. */
+  fileRefusal?(path: string): Promise<string | null>;
   sleep?(ms: number): Promise<void>;
   log?(message: string): void;
 }
@@ -162,6 +176,7 @@ export class JamesLink {
       started_by: t.started_by,
       followed: t.followed === 1,
       status: t.status,
+      background: t.background === 1,
       turn: t.turn,
       last_activity: t.last_activity,
       project_id: t.project_id ?? null,
@@ -215,12 +230,19 @@ export class JamesLink {
         // A scheduled check (scheduled-task run, bot routine, wake-up) never answers James itself.
         const check = answersJames || turnMeta?.james ? null : classifyCheckTurn(this.db, conversationId, turnMeta);
         const forJames = isJamesThread(stamped.thread) || answersJames;
+        const mark = takeOutcome(this.db, conversationId, event.turnId, this.deps.now());
         if (!forJames) { if (check) this.closeStatusOnlyRun(conversationId, check, false); return; }
         const gate = pushEligibility(this.db, {
-          source: 'reply', conversationId, thread: stamped.thread, answersJames, asked: stamped.asked, check: !!check, text: last.markdown,
+          source: 'reply', conversationId, thread: stamped.thread, answersJames, asked: stamped.asked, check: check?.kind ?? false, text: last.markdown,
+          outcome: mark?.outcome ?? null, decisionId: mark?.decision_id ?? null,
         }, this.deps.now());
+        if (mark) this.applyOutcome(conversationId, mark.outcome);
+        const attachments = [...JSON.parse(mark?.attachments_json ?? '[]') as OutcomeAttachment[], ...linkedPaths(last.markdown)];
         const verdict = this.enqueueGated(conversationId, 'reply', stamped.turn, {
           author: 'veneer', asks_question: stamped.asked, excerpt: excerpt(last.markdown), answers_james: answersJames,
+          ...(mark ? { outcome_marked: mark.outcome, nick_message: mark.nick_message, question: mark.question, recommended_answer: mark.recommended_answer } : {}),
+          ...(mark?.outcome === 'needs_nick' && mark.decision_id ? { needs_nick: [mark.decision_id], decision_version: this.cardVersion(mark.decision_id) } : {}),
+          ...(attachments.length ? { attachments } : {}),
           ...(check ? { check: { kind: check.kind, key: check.key, name: check.name, task_id: check.task_id, run_id: check.run_id } } : {}),
         }, gate);
         if (check) this.closeStatusOnlyRun(conversationId, check, verdict.push);
@@ -229,6 +251,79 @@ export class JamesLink {
     } catch (err) {
       this.log(`event handling failed for ${conversationId}: ${(err as Error).message}`);
     }
+  }
+
+  private cardVersion(id: string): number | undefined {
+    return (this.db.prepare('SELECT version FROM bot_decisions WHERE id = ?').get(id) as { version: number } | undefined)?.version;
+  }
+
+  /** The marked outcome, not a question mark in the text, says who the thread waits on. Carrying a card to Nick is James's step. */
+  private applyOutcome(conversationId: string, outcome: Outcome) {
+    const status = outcome === 'needs_james' || outcome === 'needs_nick' ? 'waiting_on_james' : outcome === 'still_working' ? 'waiting_on_veneer' : 'open';
+    this.db.prepare(
+      "UPDATE james_threads SET status = ?, question_since = CASE WHEN ? = 'waiting_on_james' THEN COALESCE(question_since, last_activity) ELSE NULL END WHERE conversation_id = ? AND status NOT IN ('archived', 'done')",
+    ).run(status, status, conversationId);
+  }
+
+  /** mark_james_update: the bot says where a James thread stands before its final message. */
+  async markUpdate(input: { conversationId: string; executionConversationId?: string; outcome: Outcome; nickMessage?: string; question?: string; recommendedAnswer?: string; decisionId?: string; attachments?: { path: string; label?: string }[] }) {
+    const { conversationId } = input;
+    const thread = getThread(this.db, conversationId);
+    if (!thread || (input.executionConversationId && input.executionConversationId !== conversationId)) {
+      return { ok: false as const, status: 403, error: 'not_a_james_thread', detail: 'Mark an update only from the chat James reads, not from a coordination, task or lane chat.' };
+    }
+    const meta = this.turnMeta.get(conversationId);
+    if (!isJamesThread(thread) && !meta?.james) {
+      return { ok: false as const, status: 403, error: 'not_a_james_thread', detail: 'James neither started nor follows this chat and did not start this turn; just reply as usual.' };
+    }
+    let decisionId: string | null = null;
+    if (input.outcome === 'needs_nick' && !this.db.prepare('SELECT 1 FROM bot_registrations WHERE conversation_id = ? AND active = 1').get(conversationId)) {
+      // An ordinary chat cannot raise a card, so the question and the recommended answer travel with the mark.
+      if (!input.question || !input.recommendedAnswer) {
+        return { ok: false as const, status: 409, error: 'question_required', detail: 'needs_nick needs question (one plain question Nick can answer) and recommended_answer (what you recommend and why).' };
+      }
+    } else if (input.outcome === 'needs_nick') {
+      const card = nickCard(this.db, conversationId, input.decisionId ?? null);
+      if ('error' in card) return { ok: false as const, status: 409, error: 'decision_card_required', detail: card.error };
+      decisionId = card.decision.id;
+    }
+    const attachments: OutcomeAttachment[] = [];
+    for (const file of input.attachments ?? []) {
+      const refused = this.deps.fileInfo?.(file.path) ? await (this.deps.fileRefusal?.(file.path) ?? null) : 'it does not exist or is outside the folders James may open';
+      if (refused) return { ok: false as const, status: 400, error: 'attachment_refused', detail: `${file.path}: ${refused}` };
+      attachments.push({ path: file.path, label: file.label ?? null });
+    }
+    saveOutcome(this.db, { conversationId, turnId: meta?.turnId ?? null, outcome: input.outcome, nickMessage: input.nickMessage ?? null, question: input.question ?? null, recommendedAnswer: input.recommendedAnswer ?? null, decisionId, attachments }, this.deps.now());
+    return {
+      ok: true as const, outcome: input.outcome, decision_id: decisionId, attachments: attachments.length,
+      next: input.outcome === 'still_working' ? 'Recorded. James is not pushed for your next message.' : 'Recorded. Write your final message now; it is pushed to James with this outcome.',
+    };
+  }
+
+  private fileUrl(threadId: string, file: string) { return `${this.origin()}/api/james/threads/${threadId}/files?path=${encodeURIComponent(file)}`; }
+
+  /** Files as https links James can fetch with his API key; Mac paths mean nothing to him. */
+  private attachmentLinks(threadId: string, files: OutcomeAttachment[]) {
+    const seen = new Set<string>();
+    return files.flatMap((file) => {
+      if (seen.has(file.path)) return [];
+      seen.add(file.path);
+      const info = this.deps.fileInfo?.(file.path);
+      return info ? [{ name: info.name, label: file.label, size: info.size, url: this.fileUrl(threadId, file.path) }] : [];
+    });
+  }
+
+  /** Only a file this thread's own messages or marks name, and only if James may open it. */
+  async openFile(threadId: string, file: string) {
+    const named = file.startsWith('/') && !!this.db.prepare(
+      `SELECT 1 WHERE EXISTS (SELECT 1 FROM james_thread_messages WHERE conversation_id = ? AND direction = 'from_veneer' AND instr(excerpt, ?) > 0)
+          OR EXISTS (SELECT 1 FROM james_turn_outcomes o, json_each(o.attachments_json) f WHERE o.conversation_id = ? AND json_extract(f.value, '$.path') = ?)`,
+    ).get(threadId, file, threadId, file);
+    const info = named ? this.deps.fileInfo?.(file) : null;
+    if (!info) return { ok: false as const, status: 404, error: 'file_not_found', detail: 'No message in this thread links to that file, or it is gone.' };
+    const refused = await (this.deps.fileRefusal?.(file) ?? null);
+    if (refused) return { ok: false as const, status: 403, error: 'refused', detail: refused };
+    return { ok: true as const, path: file, name: info.name };
   }
 
   /**
@@ -452,6 +547,8 @@ export class JamesLink {
       const live = await this.deps.statusOf(id).catch(() => 'idle');
       if (live === 'working') return { ok: false as const, status: 409, error: 'thread_working', detail: 'Veneer is mid-reply; close it now and archive after the reply lands.' };
     }
+    // Archived already means closed; marking it done would make it look open.
+    if (action === 'close' && thread.conversation_archived) return { ok: true as const, thread: this.summary(thread) };
     setStatus(this.db, id, action === 'close' ? 'done' : action === 'archive' ? 'archived' : 'open', this.deps.now());
     return { ok: true as const, thread: this.summary(getThread(this.db, id)!) };
   }
@@ -735,7 +832,7 @@ export class JamesLink {
    * (POSTed at once past the batch window and daily cap, emailed at once if the
    * webhook fails). Idempotent by key like notify_james; never follows.
    */
-  async reportToJames(input: { conversationId: string; executionConversationId?: string; text: string; idempotencyKey: string; urgentForNick?: UrgentForNick }): Promise<NotifyResult> {
+  async reportToJames(input: { conversationId: string; executionConversationId?: string; text: string; idempotencyKey: string; category: ReportCategory; urgentForNick?: UrgentForNick }): Promise<NotifyResult> {
     const { conversationId, idempotencyKey: key } = input;
     const text = input.text.trim();
     const textHash = crypto.createHash('sha256').update(text).digest('hex');
@@ -760,9 +857,9 @@ export class JamesLink {
     }, this.deps.now());
     if (!stamped) return { ok: false, status: 404, error: 'thread_not_found' };
     this.db.prepare('UPDATE james_threads SET followed = ? WHERE conversation_id = ?').run(followedBefore, conversationId);
-    const gate = pushEligibility(this.db, { source: 'routine_report', conversationId, urgent: !!input.urgentForNick, idempotencyKey: key, routineId: routine.id, scheduledTask: !!routine.scheduledTask }, this.deps.now());
+    const gate = pushEligibility(this.db, { source: 'routine_report', conversationId, urgent: !!input.urgentForNick, idempotencyKey: key, routineId: routine.id, scheduledTask: !!routine.scheduledTask, category: input.category }, this.deps.now());
     const verdict = this.enqueueGated(conversationId, 'notify', stamped.turn, {
-      author: 'veneer', excerpt: excerpt(text), text, idempotency_key: key,
+      author: 'veneer', excerpt: excerpt(text), text, idempotency_key: key, category: input.category,
       routine: { id: routine.id, name: routine.name, schedule: routine.schedule, timezone: routine.timezone, ...(routine.scheduledTask ? { kind: 'scheduled_task' } : {}) },
       ...(input.urgentForNick ? { urgent_for_nick: input.urgentForNick } : {}),
     }, gate);
@@ -832,7 +929,7 @@ export class JamesLink {
     return run();
   }
 
-  private toInbox(ids: number[], kind: 'stale', why: string) {
+  private toInbox(ids: number[], kind: 'stale' | 'merged', why: string) {
     if (!ids.length) return;
     const update = this.db.prepare(
       `UPDATE james_push_events SET push_id = 0, disposition = 'suppressed', kind = ?, gate = 'inbox', urgent = 0,
@@ -851,11 +948,44 @@ export class JamesLink {
       const version = (detail as { decision_version?: number }).decision_version;
       if (version && !this.db.prepare('SELECT 1 FROM bot_decisions WHERE id = ? AND version = ? AND stale_json IS NULL').get(detail.needs_nick[0], version)) return 'the card changed before the push went out';
     }
-    if ((e.kind === 'question_for_james' || e.kind === 'final_result') && e.turn !== null) {
+    if ((e.kind === 'question_for_james' || e.kind === 'final_result' || e.kind === 'update' || (e.kind === 'decision_for_nick' && !detail.needs_nick?.length)) && e.turn !== null) {
       const replied = this.db.prepare("SELECT 1 FROM james_thread_messages WHERE conversation_id = ? AND author = 'james' AND turn > ? LIMIT 1").get(e.conversation_id, e.turn);
       if (replied) return 'James already replied in this thread';
     }
     return null;
+  }
+
+  /**
+   * One item per thread per POST: the latest reply, carrying the earlier ones
+   * whole, and the card event it is about. Nothing is dropped.
+   */
+  private mergeByThread(pending: EventRow[]): EventRow[] {
+    const gone = new Set<number>();
+    for (const last of pending) {
+      if (last.reason !== 'reply' || pending.some((e) => e.reason === 'reply' && e.conversation_id === last.conversation_id && e.id > last.id)) continue;
+      const detail = JSON.parse(last.detail_json) as Record<string, unknown> & { needs_nick?: string[] };
+      const earlier = pending.filter((e) => e.reason === 'reply' && e.conversation_id === last.conversation_id && e.id < last.id);
+      const card = last.kind === 'decision_for_nick' && detail.needs_nick?.length
+        ? pending.find((e) => e.reason === 'notify' && e.kind === 'decision_for_nick' && (JSON.parse(e.detail_json) as { needs_nick?: string[] }).needs_nick?.[0] === detail.needs_nick?.[0]) : undefined;
+      if (!earlier.length && !card) continue;
+      if (card) detail.decision_event = (JSON.parse(card.detail_json) as { decision_event?: string }).decision_event;
+      if (earlier.length) {
+        detail.earlier_updates = earlier.map((e) => ({ event_id: e.id, turn: e.turn, kind: e.kind }));
+        detail.attachments = [...(detail.attachments as OutcomeAttachment[] ?? []), ...earlier.flatMap((e) => (JSON.parse(e.detail_json) as { attachments?: OutcomeAttachment[] }).attachments ?? [])];
+      }
+      last.detail_json = JSON.stringify(detail);
+      this.db.prepare('UPDATE james_push_events SET detail_json = ? WHERE id = ?').run(last.detail_json, last.id);
+      const merged = [...earlier, ...(card ? [card] : [])].map((e) => e.id);
+      this.toInbox(merged, 'merged', `sent inside item ${last.id}`);
+      merged.forEach((id) => gone.add(id));
+    }
+    return pending.filter((e) => !gone.has(e.id));
+  }
+
+  /** The whole message as the ledger keeps it; the event row holds only a short copy. */
+  private ledgerText(conversationId: string | null, turn: number | null): string | null {
+    if (!conversationId || turn === null) return null;
+    return (this.db.prepare('SELECT excerpt FROM james_thread_messages WHERE conversation_id = ? AND turn = ?').get(conversationId, turn) as { excerpt: string } | undefined)?.excerpt ?? null;
   }
 
   private nonUrgentBatchesToday(now: number): { count: number; last: string | null } {
@@ -892,6 +1022,7 @@ export class JamesLink {
       if (!options.immediate && last && Date.parse(last) > now - (exempt ? FAST_COALESCE_MS : COALESCE_MS)) return;
       capReached = !exempt && count === DAILY_PUSH_CAP - 1;
     }
+    pending = this.mergeByThread(pending);
     const threads = [...new Set(pending.map((e) => e.conversation_id))];
     const pushId = Number(this.db.prepare(
       "INSERT INTO james_pushes (conversation_id, kind, payload_json, status, created_at, urgent, item_count, cap_exempt) VALUES (?, 'batch', '{}', 'sending', ?, ?, ?, ?)",
@@ -939,8 +1070,10 @@ export class JamesLink {
   item(e: EventRow, pushed: boolean) {
     const detail = JSON.parse(e.detail_json) as Record<string, unknown> & {
       excerpt?: string; text?: string; needs_nick?: string[]; decision_event?: string; outcome?: Record<string, unknown>; system?: string; data?: Record<string, unknown>; gate_why?: string;
-      urgent_for_nick?: string; check?: Record<string, unknown>; routine?: Record<string, unknown>;
+      urgent_for_nick?: string; check?: Record<string, unknown>; routine?: Record<string, unknown>; category?: string;
+      outcome_marked?: Outcome; nick_message?: string | null; question?: string | null; recommended_answer?: string | null; attachments?: OutcomeAttachment[]; earlier_updates?: { event_id: number; turn: number | null; kind: string }[];
     };
+    const whole = e.reason === 'reply' ? this.ledgerText(e.conversation_id, e.turn) : null;
     const thread = e.conversation_id ? getThread(this.db, e.conversation_id) : undefined;
     const origin = this.origin();
     const base = {
@@ -954,7 +1087,15 @@ export class JamesLink {
       created_at: e.created_at,
       why: detail.gate_why ?? null,
       thread: thread ? { id: thread.conversation_id, title: thread.title ?? '(untitled)', started_by: thread.started_by, status: thread.status, turn: thread.turn, url: this.threadUrl(thread.conversation_id) } : null,
-      text: detail.text ?? detail.excerpt ?? null,
+      text: whole ? excerpt(whole, ITEM_TEXT_MAX) : detail.text ?? detail.excerpt ?? null,
+      /** What the bot marked: finished, needs_james or needs_nick; null when it marked nothing. */
+      marked: detail.outcome_marked ?? null,
+      category: detail.category ?? null,
+      earlier_updates: (detail.earlier_updates ?? []).map((u) => ({ ...u, text: excerpt(this.ledgerText(e.conversation_id, u.turn) ?? '', ITEM_TEXT_MAX) })),
+      attachments: thread ? this.attachmentLinks(thread.conversation_id, detail.attachments ?? []) : [],
+      /** One message ready for Nick, or null when nothing here is for him. */
+      nick_handoff: null as { message: string; question: string | null; recommended_answer: string | null; attachments: Array<{ name: string; url: string }>; record_answer: Record<string, unknown> | null } | null,
+      next_step: NEXT_STEP[e.kind ?? ''] ?? null,
       turn: e.turn,
       system: detail.system ?? null,
       data: detail.data ?? null,
@@ -1018,6 +1159,22 @@ export class JamesLink {
     } else if ((e.kind === 'question_for_james') && base.text) {
       base.question = base.text;
     }
+    const recommended = base.options.find((o) => o.id === base.recommended_option || o.recommended);
+    if (e.kind === 'decision_for_nick' && base.question === null && detail.question) {
+      base.question = detail.question;
+      base.recommendation = detail.recommended_answer ?? null;
+      base.next_step = 'Send nick_handoff.message to Nick, then post his exact words with reply.';
+    }
+    if (e.kind === 'decision_for_nick' && base.question) {
+      const answer = recommended?.label ?? base.recommendation;
+      base.nick_handoff = {
+        message: detail.nick_message ?? [base.question, answer ? `Recommended: ${answer}${base.recommendation && base.recommendation !== answer ? `. ${base.recommendation}` : ''}` : null].filter(Boolean).join('\n\n'),
+        question: base.question, recommended_answer: answer ?? null, attachments: base.attachments, record_answer: base.answer,
+      };
+    } else if (detail.nick_message) {
+      base.nick_handoff = { message: detail.nick_message, question: null, recommended_answer: null, attachments: base.attachments, record_answer: null };
+    }
+    if (base.nick_handoff && e.kind !== 'decision_for_nick') base.next_step = 'Send nick_handoff.message to Nick with its attachments.';
     return base;
   }
 

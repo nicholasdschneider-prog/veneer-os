@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import { z } from 'zod';
 import type Database from 'better-sqlite3';
@@ -71,6 +72,7 @@ const ListQuery = z.object({
   waiting_on: z.enum(['james', 'veneer']).optional(),
   followed: z.enum(['0', '1', 'true', 'false']).optional(),
   james: z.enum(['1', 'true']).optional(),
+  background: z.enum(['0', '1', 'true', 'false']).optional(),
   q: z.string().max(200).optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),
   offset: z.coerce.number().int().min(0).optional(),
@@ -138,7 +140,8 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
   router.get('/projects', (_req, res) => {
     const projects = db.prepare(
       `SELECT p.id AS project_id, p.name, p.slug, a.slug AS default_agent,
-              (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND c.archived = 0 AND c.side_chat_of IS NULL) AS open_threads,
+              (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND c.archived = 0 AND c.side_chat_of IS NULL AND c.channel <> 'automation') AS open_threads,
+              (SELECT COUNT(*) FROM conversations c WHERE c.project_id = p.id AND c.archived = 0 AND (c.side_chat_of IS NOT NULL OR c.channel = 'automation')) AS open_background,
               (SELECT MAX(c.last_active_at) FROM conversations c WHERE c.project_id = p.id) AS last_activity
          FROM projects p LEFT JOIN assistants a ON a.id = p.default_assistant_id AND a.deleted_at IS NULL
         ORDER BY p.sort_order IS NULL, p.sort_order, p.name COLLATE NOCASE`,
@@ -233,6 +236,7 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
       statuses: statuses as never,
       followed: q.followed === undefined ? undefined : q.followed === '1' || q.followed === 'true',
       james: !!q.james,
+      background: q.background === undefined ? undefined : q.background === '1' || q.background === 'true',
       q: q.q,
       limit: q.limit,
       offset: q.offset,
@@ -253,6 +257,20 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
     const id = resolveThreadId(db, req.params.id);
     if (!id || !getThread(db, id)) { res.status(404).json({ ok: false, error: 'thread_not_found' }); return; }
     res.json({ ok: true, thread_id: id, ...threadMessages(db, id, { limit: query.data.limit, before: query.data.before }) });
+  });
+
+  // A file a message in this thread links to, or that the bot attached for James.
+  router.get('/threads/:id/files', (req, res) => {
+    const id = resolveThreadId(db, req.params.id);
+    const target = typeof req.query.path === 'string' ? req.query.path : '';
+    if (!id || !getThread(db, id)) { res.status(404).json({ ok: false, error: 'thread_not_found' }); return; }
+    void link.openFile(id, target).then((result) => {
+      if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(result.name)}`);
+      res.type(path.extname(result.name) || 'application/octet-stream');
+      res.sendFile(result.path, { dotfiles: 'deny' }, (err) => { if (err && !res.headersSent) res.status(404).json({ ok: false, error: 'file_not_found' }); });
+    }).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
   });
 
   router.post('/threads/:id/reply', (req, res) => {

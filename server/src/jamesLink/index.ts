@@ -33,6 +33,9 @@ export function startJamesLink(ctx: AppContext, api: Router) {
   }
   const getSecret = (name: string) => ctx.doppler.get(name);
   const ownerId = () => (db.prepare("SELECT id FROM users WHERE role = 'owner' ORDER BY id LIMIT 1").get() as { id: number }).id;
+  const scrubber = new SecretScrubber(ctx);
+  void scrubber.ready();
+  const files = createFileAccess(ctx, scrubber);
   const link = new JamesLink({
     db,
     getSecret,
@@ -55,6 +58,11 @@ export function startJamesLink(ctx: AppContext, api: Router) {
     statusOf: (conversationId) => ctx.manager.statusOf(conversationId),
     stopBrowser: async (conversationId) => ctx.manager.veneerBrowserConversationStop?.(ownerId(), conversationId),
     showNotice: (conversationId, notice) => { ctx.manager.bus.emit('event', conversationId, notice); },
+    fileInfo: (file) => {
+      if (!path.isAbsolute(file) || files.readable(file)) return null;
+      try { const st = fs.statSync(file); return st.isFile() ? { name: path.basename(file), size: st.size } : null; } catch { return null; }
+    },
+    fileRefusal: (file) => files.openable(file),
     log: (message) => console.warn(message),
   });
   current = link;
@@ -71,8 +79,6 @@ export function startJamesLink(ctx: AppContext, api: Router) {
       .finally(() => { running = false; });
   }, TICK_MS);
   timer.unref?.();
-  const scrubber = new SecretScrubber(ctx);
-  void scrubber.ready();
   const router = express.Router();
   router.use(maskResponses(scrubber));
   const builds = {
@@ -81,7 +87,7 @@ export function startJamesLink(ctx: AppContext, api: Router) {
     ownerId,
   };
   const ui = createUiGateway(ctx, () => api, { scrubber, hashKey: () => getSecret(JAMES_API_KEY_NAME) });
-  const stage = createJamesStageRouter(stageService(ctx), createFileAccess(ctx, scrubber));
+  const stage = createJamesStageRouter(stageService(ctx), files);
   router.use(createJamesRouter(db, link, getSecret, builds, createJamesDecisionRouter(ctx, contextMirror(ctx)), ui, stage));
   return {
     link,

@@ -414,17 +414,38 @@ const TOOLS: ToolDef[] = [
     },
   },
   {
+    name: 'mark_james_update',
+    description:
+      'In a thread James started or follows, or when answering his message, say where the work stands. Call it once, right before your final message of the turn; that message is then pushed to James with this outcome. finished: what he asked for is done. needs_james: he must answer or do something. needs_nick: only Nick can decide; pass question and recommended_answer, or, as a registered bot, first raise_decision with a recommended choice. Refused without them. still_working: nothing for anyone to do yet, James is not pushed. If something is for Nick (a finished milestone, images, a question), write nick_message as one plain message James can send as it is, and list the files in attachments; James receives them as links he can open. An unmarked message is pushed to James as it is. Never use still_working to hide a problem or a question.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        outcome: { type: 'string', enum: ['finished', 'needs_james', 'needs_nick', 'still_working'] },
+        nick_message: { type: 'string', description: 'One ready-to-send message for Nick, in plain words, with the recommended answer if it asks something. Omit when nothing is for Nick.' },
+        question: { type: 'string', description: 'For needs_nick in an ordinary chat: one plain question Nick can answer.' },
+        recommended_answer: { type: 'string', description: 'For needs_nick in an ordinary chat: what you recommend, and why in a few words.' },
+        decision_id: { type: 'string', description: 'For needs_nick from a registered bot: the open card. Omit when this chat has exactly one.' },
+        attachments: {
+          type: 'array', maxItems: 20, description: 'Files James or Nick should get.',
+          items: { type: 'object', properties: { path: { type: 'string', description: 'Absolute path.' }, label: { type: 'string' } }, required: ['path'] },
+        },
+      },
+      required: ['outcome'],
+    },
+  },
+  {
     name: 'report_to_james',
     description:
-      'From a run of one of THIS bot\'s own routines that is set to report to James (save_bot_routine report_to_james true), or from the run chat of a scheduled automation set to report to James (update_scheduled_task report_to_james true) within 3 hours of the run starting, tell James what the run found; both are set only when the owner or James relaying the owner asked. Report something broken, a failed or nearly failed call with its root cause and the fix already underway, or a watched reply that needs Nick. Refused outside such a run. Send one self-contained message (what happened, verified facts with sources, what you already did, what Nick must decide), with a stable idempotency_key; a retry with the same key and text sends nothing. Set urgent_for_nick (money, customer, phone, order or outage) when something broke that Nick must see now: it reaches James at once, skipping his batching and daily cap. Without it the report joins James\'s next batch. Quiet runs report nothing. An automation with a copy chat also posts a labelled copy there after the alert; the result\'s copy says posted or failed, and a failed copy never means the alert failed, so do not resend. Read it back with read_james_notification.',
+      'From a run of one of THIS bot\'s own routines that is set to report to James (save_bot_routine report_to_james true), or from the run chat of a scheduled automation set to report to James (update_scheduled_task report_to_james true) within 3 hours of the run starting, tell James what the run found; both are set only when the owner or James relaying the owner asked. Only four things are pushed: a real failure, a customer send that is stuck, an address problem, or a milestone James or Nick was promised (including a watched reply that arrived). Anything else is category log_only, which is recorded and not pushed. Refused outside such a run. Send one self-contained message (what happened, verified facts with sources, what you already did, what Nick must decide), with a stable idempotency_key; a retry with the same key and text sends nothing. Set urgent_for_nick (money, customer, phone, order or outage) when something broke that Nick must see now: it reaches James at once, skipping his batching and daily cap. Without it the report joins James\'s next batch. Quiet runs report nothing. An automation with a copy chat also posts a labelled copy there after the alert; the result\'s copy says posted or failed, and a failed copy never means the alert failed, so do not resend. Read it back with read_james_notification.',
     inputSchema: {
       type: 'object',
       properties: {
         text: { type: 'string', description: 'The self-contained report for James.' },
         idempotency_key: { type: 'string', description: 'Stable key, 8-200 printable characters, for example tess-voice-20261222-call-3f2a.' },
+        category: { type: 'string', enum: ['failure', 'customer_send_stuck', 'address_problem', 'promised_milestone', 'log_only'], description: 'failure: something is broken now. A call or check that went fine, was handled, or needs nobody is log_only.' },
         urgent_for_nick: { type: 'string', enum: ['money', 'customer', 'phone', 'order', 'outage'], description: 'Only for a money, customer, phone or order failure, or an outage, that Nick must see now.' },
       },
-      required: ['text', 'idempotency_key'],
+      required: ['text', 'idempotency_key', 'category'],
     },
   },
   {
@@ -1429,10 +1450,17 @@ async function callTool(
       });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }
+    if (name === 'mark_james_update') {
+      const result = await callApi('/api/james-notify/mark', {
+        method: 'POST',
+        body: JSON.stringify(Object.fromEntries(['outcome', 'nick_message', 'question', 'recommended_answer', 'decision_id', 'attachments'].filter((key) => args[key] !== undefined).map((key) => [key, args[key]]))),
+      });
+      return { content: [{ type: 'text', text: JSON.stringify(result) }] };
+    }
     if (name === 'report_to_james') {
       const result = await callApi('/api/james-notify/report', {
         method: 'POST',
-        body: JSON.stringify({ text: args.text, idempotency_key: args.idempotency_key, ...(args.urgent_for_nick === undefined ? {} : { urgent_for_nick: args.urgent_for_nick }) }),
+        body: JSON.stringify({ text: args.text, idempotency_key: args.idempotency_key, category: args.category, ...(args.urgent_for_nick === undefined ? {} : { urgent_for_nick: args.urgent_for_nick }) }),
       });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }

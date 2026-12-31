@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type Database from 'better-sqlite3';
 import type { ThreadRow } from './registry.js';
+import type { Outcome } from './outcomes.js';
 
 /**
  * The one push-eligibility gate for James's webhook (build #1350, Nick approved
@@ -13,13 +14,19 @@ import type { ThreadRow } from './registry.js';
  *   question_for_james  the reply to James's own message (or a scheduled check)
  *                       that asks him something;
  *   final_result        the reply to James's own message, or the end of work in
- *                       a thread he started (no build, wake-up or decision still
- *                       pending there, and not a build-queued/started ack);
+ *                       a thread he started;
+ *   update              a reply in a thread he started that the bot did not mark
+ *                       and that has work pending: pushed, never hidden;
  *   failure             something broke (approved action blocked, Brock relay
  *                       down, an unknown system notice) — always urgent;
  *   notify              a notify_james a human in that chat directed;
- *   routine_alert       report_to_james from a run of a routine or scheduled task set to report to James;
+ *   routine_alert       report_to_james from a run of a routine or scheduled task set to report to James,
+ *                       for a real failure, a stuck customer send, an address problem or a promised milestone;
  *   test                James's own test push.
+ *
+ * In a James thread the bot states the outcome (mark_james_update, outcomes.ts)
+ * and that decides; wording and pending work are only a fallback for unmarked
+ * messages, and the fallback pushes (build #1503).
  *
  * Everything else is an inbox row James can pull (GET /api/james/inbox) and the
  * 8:30 AM ET digest summarizes. Urgent items (money, customer, phone, order or
@@ -28,14 +35,20 @@ import type { ThreadRow } from './registry.js';
  * 2026-12-23). Other items past the cap stay pending for the next POST.
  */
 
-export const PUSH_KINDS = ['decision_for_nick', 'decision_closed', 'question_for_james', 'final_result', 'failure', 'notify', 'routine_alert', 'test'] as const;
+export const PUSH_KINDS = ['decision_for_nick', 'decision_closed', 'question_for_james', 'final_result', 'update', 'failure', 'notify', 'routine_alert', 'test'] as const;
 export type PushKind = (typeof PUSH_KINDS)[number];
 export const INBOX_KINDS = [
   'progress', 'build_ack', 'nick_thread', 'wake_chain_stopped', 'approved_action_stuck', 'status_check',
   // 'capped' only on rows from before 2026-12-23; the cap now holds items instead.
   'duplicate', 'quiet', 'status_changed', 'stale', 'capped',
+  // An earlier message carried inside a later item of the same POST, and a routine's log-only report.
+  'merged', 'routine_log',
 ] as const;
 export type InboxKind = (typeof INBOX_KINDS)[number];
+
+/** What a routine or automation may push for (Nick, 2026-12-31); log_only is recorded, not pushed. */
+export const REPORT_CATEGORIES = ['failure', 'customer_send_stuck', 'address_problem', 'promised_milestone', 'log_only'] as const;
+export type ReportCategory = (typeof REPORT_CATEGORIES)[number];
 
 export const COALESCE_MS = 10 * 60_000;
 export const DAILY_PUSH_CAP = 12;
@@ -60,13 +73,16 @@ export type GateEvent =
     thread: Pick<ThreadRow, 'started_by' | 'followed'>;
     answersJames: boolean;
     asked: boolean;
-    check: boolean;
+    check: false | 'scheduled_task' | 'routine' | 'wakeup';
     text: string;
+    /** What the bot marked in this turn, if it did. */
+    outcome?: Outcome | null;
+    decisionId?: string | null;
   }
   | { source: 'system'; conversationId: string; systemKind: string; data?: Record<string, unknown>; text: string }
   | { source: 'notify'; conversationId: string; urgent: boolean; idempotencyKey: string }
   /** report_to_james from a run of a routine (build #1351) or scheduled task (build #1439) the owner set to report to James. */
-  | { source: 'routine_report'; conversationId: string; urgent: boolean; idempotencyKey: string; routineId: string; scheduledTask?: boolean };
+  | { source: 'routine_report'; conversationId: string; urgent: boolean; idempotencyKey: string; routineId: string; scheduledTask?: boolean; category: ReportCategory };
 
 /** System notices that are never pushed: James reads them in the inbox or digest. */
 const INBOX_SYSTEM = new Set(['wake_chain_stopped']);
@@ -122,6 +138,7 @@ export function pushEligibility(db: Database.Database, event: GateEvent, nowMs: 
   const id = event.conversationId;
 
   if (event.source === 'routine_report') {
+    if (event.category === 'log_only') return inbox('routine_log', 'the run marked this log only');
     return push('routine_alert', `${event.scheduledTask ? 'scheduled task' : 'routine'} ${event.routineId} reported to James`, sha(`routine|${event.routineId}|${event.idempotencyKey}`), event.urgent);
   }
   if (event.source === 'notify') {
@@ -144,8 +161,16 @@ export function pushEligibility(db: Database.Database, event: GateEvent, nowMs: 
 
   // A reply in a thread James started, follows, or the answer to his own message.
   const text = normalize(event.text);
+  switch (event.outcome) {
+    case 'finished': return push('final_result', 'the bot marked this finished', sha(`result|${id}|${text}`));
+    case 'needs_james': return push('question_for_james', 'the bot marked this as needing James', sha(`question|${id}|${text}`));
+    case 'needs_nick': return push('decision_for_nick', 'the bot marked this as needing Nick', sha(`needs-nick|${id}|${event.decisionId ?? ''}|${text}`));
+    case 'still_working': return inbox('progress', 'the bot marked this still working');
+    default: break;
+  }
   if (event.thread.started_by === 'nick' && !event.answersJames) return inbox('nick_thread', 'Nick started this thread and sees it in Veneer');
-  if (event.check) {
+  // A wake-up in a thread James started carries his work forward; only timed runs are checks there.
+  if (event.check && !(event.check === 'wakeup' && event.thread.started_by === 'james')) {
     return event.asked
       ? push('question_for_james', 'a scheduled check asks James', sha(`question|${id}|${text}`))
       : inbox('status_check', 'status-only scheduled check');
@@ -162,9 +187,9 @@ export function pushEligibility(db: Database.Database, event: GateEvent, nowMs: 
         ? push('question_for_james', 'a finished build asks James something', sha(`question|${id}|${text}`))
         : push('final_result', 'a build James asked for finished its turn', sha(`result|${id}|${text}`));
     }
-    if (hasPendingWork(db, id)) return inbox('progress', 'work still pending in this thread (build, wake-up or decision)');
-    return event.asked
-      ? push('question_for_james', 'the finished work asks James something', sha(`question|${id}|${text}`))
+    if (event.asked) return push('question_for_james', 'the message asks James something', sha(`question|${id}|${text}`));
+    return hasPendingWork(db, id)
+      ? push('update', 'the bot did not mark this update and more work is pending here; read it for anything James or Nick must do', sha(`update|${id}|${text}`))
       : push('final_result', 'work James asked for is finished', sha(`result|${id}|${text}`));
   }
   return inbox('progress', 'progress in a followed thread');

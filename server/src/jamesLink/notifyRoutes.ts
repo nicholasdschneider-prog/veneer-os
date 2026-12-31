@@ -1,5 +1,7 @@
 import express from 'express';
 import { z } from 'zod';
+import { OUTCOMES } from './outcomes.js';
+import { REPORT_CATEGORIES } from './pushGate.js';
 import { URGENT_FOR_NICK, type JamesLink } from './service.js';
 
 /**
@@ -19,7 +21,17 @@ const NotifyBody = z.object({
 const ReportBody = z.object({
   text: z.string().trim().min(1).max(8_000),
   idempotency_key: z.string().trim().regex(/^[\x21-\x7e]{8,200}$/),
+  category: z.enum(REPORT_CATEGORIES),
   urgent_for_nick: z.enum(URGENT_FOR_NICK).optional(),
+}).refine((b) => !(b.category === 'log_only' && b.urgent_for_nick));
+
+const MarkBody = z.object({
+  outcome: z.enum(OUTCOMES),
+  nick_message: z.string().trim().min(1).max(8_000).optional(),
+  question: z.string().trim().min(1).max(2_000).optional(),
+  recommended_answer: z.string().trim().min(1).max(2_000).optional(),
+  decision_id: z.string().trim().min(1).max(100).optional(),
+  attachments: z.array(z.object({ path: z.string().min(2).max(2_000).startsWith('/'), label: z.string().trim().max(200).optional() })).max(20).optional(),
 });
 
 export function createJamesNotifyRouter(getLink: () => JamesLink | null) {
@@ -46,13 +58,26 @@ export function createJamesNotifyRouter(getLink: () => JamesLink | null) {
   /** report_to_james: only from a run of this chat's own routine, or the run chat of a scheduled task, that is set to report to James. */
   router.post('/report', (req, res) => {
     const body = ReportBody.safeParse(req.body);
-    if (!body.success) { res.status(400).json({ ok: false, error: 'text and idempotency_key (8-200 printable characters) are required; urgent_for_nick (money, customer, phone, order or outage) is optional' }); return; }
+    if (!body.success) { res.status(400).json({ ok: false, error: 'text, idempotency_key (8-200 printable characters) and category are required. category: failure (something is really broken), customer_send_stuck, address_problem, promised_milestone, or log_only (recorded, not pushed). urgent_for_nick (money, customer, phone, order or outage) is optional and never goes with log_only' }); return; }
     void getLink()!.reportToJames({
       conversationId: req.agentConversationId!,
       executionConversationId: req.agentExecutionConversationId,
       text: body.data.text,
       idempotencyKey: body.data.idempotency_key,
+      category: body.data.category,
       urgentForNick: body.data.urgent_for_nick,
+    }).then((result) => {
+      if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
+      res.json(result);
+    }).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
+  });
+  /** mark_james_update: where this James thread stands, stated right before the final message. */
+  router.post('/mark', (req, res) => {
+    const body = MarkBody.safeParse(req.body);
+    if (!body.success) { res.status(400).json({ ok: false, error: `outcome must be one of ${OUTCOMES.join(', ')}; nick_message, question, recommended_answer, decision_id and attachments [{path (absolute), label?}] are optional` }); return; }
+    void getLink()!.markUpdate({
+      conversationId: req.agentConversationId!, executionConversationId: req.agentExecutionConversationId,
+      outcome: body.data.outcome, nickMessage: body.data.nick_message, question: body.data.question, recommendedAnswer: body.data.recommended_answer, decisionId: body.data.decision_id, attachments: body.data.attachments,
     }).then((result) => {
       if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
       res.json(result);

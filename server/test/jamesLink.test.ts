@@ -909,15 +909,23 @@ describe('push gate (build #1350): allowlist, batching, cap, urgent bypass, inbo
   });
   beforeEach(() => { clock += PUSH_GAP_MS + 1; });
 
-  it('keeps build acks and progress with pending work in the inbox, and pushes the finished build', async () => {
+  it('keeps build acks in the inbox, pushes an unmarked update even with work pending, and pushes the finished build', async () => {
     veneerReply(T, 't-ack', 'Build #1348 queued at position 2. I will report when it is done.');
     db.prepare(`INSERT INTO conversation_wakeups (id, conversation_id, wake_key, reason, scheduled_for, status)
                 VALUES ('gate-w1', ?, 'k', 'check later', ?, 'pending')`).run(T, new Date(clock + 3_600_000).toISOString());
-    veneerReply(T, 't-prog', 'Twilio number provisioned; wiring the IVR next.');
     await settle();
     expect(fetchMock).not.toHaveBeenCalled();
+    veneerReply(T, 't-prog', 'Twilio number provisioned; wiring the IVR next.');
+    await settle();
+    expect(items()).toEqual([expect.objectContaining({ kind: 'update', marked: null, text: 'Twilio number provisioned; wiring the IVR next.' })]);
+    await link.markUpdate({ conversationId: T, outcome: 'still_working' });
+    veneerReply(T, 't-prog2', 'Still wiring the IVR.');
+    await settle();
+    expect(items()).toHaveLength(1);
     expect(db.prepare("SELECT kind FROM james_push_events WHERE conversation_id = ? AND reason = 'reply' ORDER BY id").all(T))
-      .toEqual([{ kind: 'build_ack' }, { kind: 'progress' }]);
+      .toEqual([{ kind: 'build_ack' }, { kind: 'update' }, { kind: 'progress' }]);
+    fetchMock.mockClear();
+    clock += PUSH_GAP_MS + 1;
     db.prepare("UPDATE conversation_wakeups SET status = 'delivered' WHERE id = 'gate-w1'").run();
     const job = db.prepare("INSERT INTO build_queue (user_id, conversation_id, title, brief, status) VALUES (1, ?, 'Phone', 'b', 'running')").run(T);
     veneerReply(T, 't-done', 'Build #1348 is done and committed; deployment pending a restart.');
@@ -1020,7 +1028,7 @@ describe('report_to_james (build #1351): routine runs set to report to James', (
   let rServer: Server;
   const items = () => fetchMock.mock.calls.flatMap((c) => JSON.parse(c[1].body).items ?? []);
   const report = (agent: string, body: Record<string, unknown>) => fetch(`${rBase}/api/james-notify/report`, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'x-test-agent': agent }, body: JSON.stringify(body),
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-test-agent': agent }, body: JSON.stringify({ category: 'failure', ...body }),
   });
   const routine = (id: string, chat: string, flag: number, enabled = 1) => db.prepare(
     `INSERT INTO bot_routines (id, conversation_id, created_by, name, instructions, kind, schedule_json, timezone, enabled, report_to_james)

@@ -298,6 +298,7 @@ export const BOT_RULES: UiRuleSet = {
     { method: 'POST', path: '/bot-communication/chats/:chat/briefings', reason: BOT },
     { method: 'POST', path: '/james-notify/', reason: BOT },
     { method: 'POST', path: '/james-notify/report', reason: BOT },
+    { method: 'POST', path: '/james-notify/mark', reason: BOT },
     { method: 'GET', path: '/james-notify/:key', reason: BOT },
     { method: 'GET', path: '/approved-actions/', reason: BOT },
     { method: 'POST', path: '/approved-actions/confirm', reason: BOT },

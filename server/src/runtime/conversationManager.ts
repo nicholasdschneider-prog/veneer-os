@@ -6,6 +6,7 @@ import { coalescePeriodicChecks } from '../botWorkflows/periodicChecks.js';
 import { resultReplyWake, queuedResultReplyWake } from '../bots/communication.js';
 import { turnToolUserId } from '../bots/employeeAccess.js';
 import { coordinationLane, coordinationFamily } from '../coordination/store.js';
+import { jamesThreadNote } from '../jamesLink/outcomes.js';
 import { BOT_LANE_RULES, hasBotLane, botLaneOfConversation, spliceSurfacedNotices, surfacedRows, takeSurfacedContext } from '../coordination/botLane.js';
 import { createCsTicketService } from '../csTickets/service.js';
 import { createTaskService, isHumanTaskNoteWake, TASK_CAP_PER_OWNER } from '../tasks/service.js';
@@ -2089,6 +2090,8 @@ export function createConversationManager({
     // The whole ticket record rides along every ticket-chat turn, so the bot never re-reads OrderOps for backstory.
     const ticketRecord = ticketLane ? csTickets.contextBlock(conv.id) : taskLane ? taskService.contextBlock(conv.id) : null;
     if (ticketRecord) memoryBlock = [ticketRecord, memoryBlock].filter(Boolean).join('\n\n');
+    const jamesNote = !lane && !optional ? jamesThreadNote(db, conv.id) : null;
+    if (jamesNote) memoryBlock = [jamesNote, memoryBlock].filter(Boolean).join('\n\n');
     // The tools run as the owner on this turn; the bot must still know who asked.
     const requester = toolUserId !== actorUserId
       ? `This message is from ${(db.prepare('SELECT display_name FROM users WHERE id=?').get(actorUserId) as { display_name: string }).display_name}, a teammate with a restricted account, not the chat's owner. It carries only that person's authority.`
