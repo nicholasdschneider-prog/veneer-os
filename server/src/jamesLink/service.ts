@@ -10,12 +10,13 @@ import { pruneIdempotency } from './idempotency.js';
 import { classifyCheckTurn, openDecisions, threadContext, type CheckInfo, type CheckTurn } from './checks.js';
 import { ApprovedActions, type ApprovedActionInput } from './approvedActions.js';
 import { linkedPaths, nickCard, saveOutcome, takeOutcome, type Outcome, type OutcomeAttachment } from './outcomes.js';
+import { hardNext, workEnded, workStarted, workView } from './work.js';
 import { capExempt, COALESCE_MS, DAILY_PUSH_CAP, FAST_COALESCE_MS, isDuplicate, pushEligibility, sha, type GateEvent, type GateResult, type ReportCategory } from './pushGate.js';
 import { syncDecisionCards, type CardEvent } from './decisionCards.js';
 import { decisionBrief } from '../brockRelay/relay.js';
 import type { Decision } from '../bots/service.js';
 import {
-  JAMES_MARKER, ensureThread, excerpt, getState, getThread, iso, isJamesThread, listThreads, resolveThreadId, setState, setStatus,
+  JAMES_MARKER, isRegisteredBotChat, ensureThread, excerpt, getState, getThread, iso, isJamesThread, listThreads, resolveThreadId, setState, setStatus,
   stampMessage, StaleTurnError, type ThreadRow,
 } from './registry.js';
 
@@ -177,6 +178,7 @@ export class JamesLink {
       followed: t.followed === 1,
       status: t.status,
       background: t.background === 1,
+      work: t.background === 1 ? null : workView(t),
       turn: t.turn,
       last_activity: t.last_activity,
       project_id: t.project_id ?? null,
@@ -207,6 +209,7 @@ export class JamesLink {
           conversationId, direction: 'to_veneer', author, via: origin?.kind ?? event.via,
           sourceRef: `turn:${event.turnId}`, text: event.text, botOrigin: author === 'bot',
         }, this.deps.now());
+        workStarted(this.db, conversationId, author === 'human' ? 'a person' : author === 'james' ? 'James' : 'bot', this.deps.now());
       } else if (event.type === 'text_final') {
         this.lastText.set(conversationId, { turnId: event.turnId, markdown: event.markdown });
       } else if (event.type === 'turn_done') {
@@ -231,6 +234,7 @@ export class JamesLink {
         const check = answersJames || turnMeta?.james ? null : classifyCheckTurn(this.db, conversationId, turnMeta);
         const forJames = isJamesThread(stamped.thread) || answersJames;
         const mark = takeOutcome(this.db, conversationId, event.turnId, this.deps.now());
+        workEnded(this.db, conversationId, mark, this.deps.now());
         if (!forJames) { if (check) this.closeStatusOnlyRun(conversationId, check, false); return; }
         const gate = pushEligibility(this.db, {
           source: 'reply', conversationId, thread: stamped.thread, answersJames, asked: stamped.asked, check: check?.kind ?? false, text: last.markdown,
@@ -266,15 +270,20 @@ export class JamesLink {
   }
 
   /** mark_james_update: the bot says where a James thread stands before its final message. */
-  async markUpdate(input: { conversationId: string; executionConversationId?: string; outcome: Outcome; nickMessage?: string; question?: string; recommendedAnswer?: string; decisionId?: string; attachments?: { path: string; label?: string }[] }) {
+  async markUpdate(input: { conversationId: string; executionConversationId?: string; outcome: Outcome; nickMessage?: string; question?: string; recommendedAnswer?: string; decisionId?: string; attachments?: { path: string; label?: string }[]; nextAction?: string; dueAt?: string; doneWhen?: string; waitingOn?: 'outside' }) {
     const { conversationId } = input;
     const thread = getThread(this.db, conversationId);
     if (!thread || (input.executionConversationId && input.executionConversationId !== conversationId)) {
       return { ok: false as const, status: 403, error: 'not_a_james_thread', detail: 'Mark an update only from the chat James reads, not from a coordination, task or lane chat.' };
     }
     const meta = this.turnMeta.get(conversationId);
-    if (!isJamesThread(thread) && !meta?.james) {
+    const forJames = isJamesThread(thread) || !!meta?.james;
+    if (thread.background || (!forJames && isRegisteredBotChat(this.db, conversationId))) {
       return { ok: false as const, status: 403, error: 'not_a_james_thread', detail: 'James neither started nor follows this chat and did not start this turn; just reply as usual.' };
+    }
+    if (input.dueAt && Date.parse(input.dueAt) < this.deps.now()) return { ok: false as const, status: 400, error: 'due_in_the_past', detail: `due_at is before now (${iso(this.deps.now())}).` };
+    if (input.outcome === 'still_working' && !input.nextAction && !hardNext(this.db, conversationId, this.deps.now()) && !isRegisteredBotChat(this.db, conversationId)) {
+      return { ok: false as const, status: 409, error: 'next_action_required', detail: 'Nothing is scheduled or queued here, so say what happens next: next_action (one plain sentence) and due_at. If nothing is left to do, the outcome is finished.' };
     }
     let decisionId: string | null = null;
     if (input.outcome === 'needs_nick' && !this.db.prepare('SELECT 1 FROM bot_registrations WHERE conversation_id = ? AND active = 1').get(conversationId)) {
@@ -293,10 +302,11 @@ export class JamesLink {
       if (refused) return { ok: false as const, status: 400, error: 'attachment_refused', detail: `${file.path}: ${refused}` };
       attachments.push({ path: file.path, label: file.label ?? null });
     }
-    saveOutcome(this.db, { conversationId, turnId: meta?.turnId ?? null, outcome: input.outcome, nickMessage: input.nickMessage ?? null, question: input.question ?? null, recommendedAnswer: input.recommendedAnswer ?? null, decisionId, attachments }, this.deps.now());
+    saveOutcome(this.db, { conversationId, turnId: meta?.turnId ?? null, outcome: input.outcome, nickMessage: input.nickMessage ?? null, question: input.question ?? null, recommendedAnswer: input.recommendedAnswer ?? null, decisionId, attachments,
+      nextAction: input.nextAction ?? null, dueAt: input.dueAt ? iso(Date.parse(input.dueAt)) : null, doneWhen: input.doneWhen ?? null, waitingOn: input.waitingOn ?? null }, this.deps.now());
     return {
       ok: true as const, outcome: input.outcome, decision_id: decisionId, attachments: attachments.length,
-      next: input.outcome === 'still_working' ? 'Recorded. James is not pushed for your next message.' : 'Recorded. Write your final message now; it is pushed to James with this outcome.',
+      next: !forJames ? 'Recorded. Write your final message now; nothing is pushed.' : input.outcome === 'still_working' ? 'Recorded. James is not pushed for your next message.' : 'Recorded. Write your final message now; it is pushed to James with this outcome.',
     };
   }
 
@@ -362,8 +372,8 @@ export class JamesLink {
   /** Record an event with the gate's verdict; a push-eligible repeat within 24 hours becomes an inbox duplicate. */
   private enqueueGated(conversationId: string | null, reason: PushReason, turn: number | null, detail: Record<string, unknown>, gate: GateResult) {
     let verdict: GateResult = gate;
-    if (gate.push && !gate.urgent && isDuplicate(this.db, gate.dedupeKey, this.deps.now())) {
-      verdict = { push: false, kind: 'duplicate', urgent: false, dedupeKey: gate.dedupeKey, why: `same ${gate.kind} already pushed in the last 24 hours` };
+    if (gate.push && !gate.urgent && isDuplicate(this.db, gate.dedupeKey, this.deps.now(), gate.dedupeMs)) {
+      verdict = { push: false, kind: 'duplicate', urgent: false, dedupeKey: gate.dedupeKey, why: gate.dedupeMs ? 'this problem was already pushed in the last 7 days' : `same ${gate.kind} already pushed in the last 24 hours` };
     }
     const id = this.enqueue(conversationId, reason, turn, { ...detail, gate_why: verdict.why, ...(verdict.kind === 'duplicate' && gate.push ? { duplicate_of_kind: gate.kind } : {}) }, {
       suppressed: !verdict.push, kind: verdict.kind, dedupeKey: verdict.dedupeKey, urgent: verdict.urgent, gate: verdict.push ? 'push' : 'inbox',
@@ -417,6 +427,7 @@ export class JamesLink {
       throw err;
     }
     // A James message to a registered bot that carries Nick's approval is tracked until done.
+    workStarted(this.db, id, 'James', this.deps.now());
     let tracked: ReturnType<ApprovedActions['intake']> = null;
     try {
       tracked = this.approved.intake({ conversationId: id, text, sourceRef: ref, sourceTurn: stamped.turn, explicit: approvedAction ?? null });
@@ -458,7 +469,7 @@ export class JamesLink {
   }
 
   /** Start a new thread under James's name; he follows it for pushes. */
-  async createThread(input: { projectId: string; folderId?: string | null; title: string; text: string }) {
+  async createThread(input: { projectId: string; folderId?: string | null; title: string; text: string; doneWhen?: string; dueAt?: string }) {
     let id: string;
     try {
       id = createJamesConversation(this.db, { projectId: input.projectId, folderId: input.folderId, title: input.title });
@@ -473,7 +484,8 @@ export class JamesLink {
     ).run(id);
     const posted = await this.postReply(id, 0, input.text);
     if (!posted.ok) return posted;
-    return { ...posted, status_code: 201 as const };
+    this.db.prepare('UPDATE james_threads SET done_when = ?, due_at = COALESCE(?, due_at) WHERE conversation_id = ?').run(input.doneWhen ?? null, input.dueAt ? iso(Date.parse(input.dueAt)) : null, id);
+    return { ...posted, thread: this.summary(getThread(this.db, id)!), status_code: 201 as const };
   }
 
   bots() {
@@ -832,7 +844,7 @@ export class JamesLink {
    * (POSTed at once past the batch window and daily cap, emailed at once if the
    * webhook fails). Idempotent by key like notify_james; never follows.
    */
-  async reportToJames(input: { conversationId: string; executionConversationId?: string; text: string; idempotencyKey: string; category: ReportCategory; urgentForNick?: UrgentForNick }): Promise<NotifyResult> {
+  async reportToJames(input: { conversationId: string; executionConversationId?: string; text: string; idempotencyKey: string; category: ReportCategory; caseKey?: string; urgentForNick?: UrgentForNick }): Promise<NotifyResult> {
     const { conversationId, idempotencyKey: key } = input;
     const text = input.text.trim();
     const textHash = crypto.createHash('sha256').update(text).digest('hex');
@@ -857,9 +869,9 @@ export class JamesLink {
     }, this.deps.now());
     if (!stamped) return { ok: false, status: 404, error: 'thread_not_found' };
     this.db.prepare('UPDATE james_threads SET followed = ? WHERE conversation_id = ?').run(followedBefore, conversationId);
-    const gate = pushEligibility(this.db, { source: 'routine_report', conversationId, urgent: !!input.urgentForNick, idempotencyKey: key, routineId: routine.id, scheduledTask: !!routine.scheduledTask, category: input.category }, this.deps.now());
+    const gate = pushEligibility(this.db, { source: 'routine_report', conversationId, urgent: !!input.urgentForNick, idempotencyKey: key, routineId: routine.id, scheduledTask: !!routine.scheduledTask, category: input.category, caseKey: input.caseKey }, this.deps.now());
     const verdict = this.enqueueGated(conversationId, 'notify', stamped.turn, {
-      author: 'veneer', excerpt: excerpt(text), text, idempotency_key: key, category: input.category,
+      author: 'veneer', excerpt: excerpt(text), text, idempotency_key: key, category: input.category, case_key: input.caseKey ?? null,
       routine: { id: routine.id, name: routine.name, schedule: routine.schedule, timezone: routine.timezone, ...(routine.scheduledTask ? { kind: 'scheduled_task' } : {}) },
       ...(input.urgentForNick ? { urgent_for_nick: input.urgentForNick } : {}),
     }, gate);
@@ -1060,6 +1072,8 @@ export class JamesLink {
     } as Record<string, unknown> & { push_id: number };
   }
 
+  nowMs() { return this.deps.now(); }
+  apiBase() { return `${this.origin()}/api/james`; }
   private origin() { return this.deps.publicOrigin?.replace(/\/$/, '') ?? ''; }
 
   /**

@@ -50,7 +50,7 @@ function turn(id: string, origin?: { kind: 'agent' | 'wakeup' | 'build_queue'; f
   return `t-${n}`;
 }
 const report = async (agent: string, body: Record<string, unknown>, lane?: string) => {
-  const res = await fetch(`${base}/report`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-agent': agent, ...(lane ? { 'x-lane': lane } : {}) }, body: JSON.stringify({ category: 'failure', ...body }) });
+  const res = await fetch(`${base}/report`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-agent': agent, ...(lane ? { 'x-lane': lane } : {}) }, body: JSON.stringify({ category: 'failure', case_key: String(body.idempotency_key), ...body }) });
   return { http: res.status, ...(await res.json()) as Record<string, any> };
 };
 const posts = () => webhook.mock.calls.map((c) => JSON.parse(c[1].body));

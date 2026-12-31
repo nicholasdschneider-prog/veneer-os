@@ -58,12 +58,14 @@ export const FAST_COALESCE_MS = 60_000;
 /** Thread replies and card events neither wait for the batch window nor count toward the daily cap. */
 export const capExempt = (e: { reason: string; kind: string | null }) =>
   e.reason === 'reply' || e.kind === 'decision_for_nick' || e.kind === 'decision_closed';
+/** One routine alert per problem in this long, unless it turns urgent. */
+export const REPORT_CASE_MS = 7 * 24 * 3_600_000;
 export const DEDUPE_MS = 24 * 3_600_000;
 /** Nick worked in the chat this recently: an approved-action stall is not news to him. */
 export const NICK_ACTIVE_MS = 2 * 3_600_000;
 
 export type GateResult =
-  | { push: true; kind: PushKind; urgent: boolean; dedupeKey: string; why: string }
+  | { push: true; kind: PushKind; urgent: boolean; dedupeKey: string; dedupeMs?: number; why: string }
   | { push: false; kind: InboxKind; urgent: false; dedupeKey: string | null; why: string };
 
 export type GateEvent =
@@ -82,7 +84,7 @@ export type GateEvent =
   | { source: 'system'; conversationId: string; systemKind: string; data?: Record<string, unknown>; text: string }
   | { source: 'notify'; conversationId: string; urgent: boolean; idempotencyKey: string }
   /** report_to_james from a run of a routine (build #1351) or scheduled task (build #1439) the owner set to report to James. */
-  | { source: 'routine_report'; conversationId: string; urgent: boolean; idempotencyKey: string; routineId: string; scheduledTask?: boolean; category: ReportCategory };
+  | { source: 'routine_report'; conversationId: string; urgent: boolean; idempotencyKey: string; routineId: string; scheduledTask?: boolean; category: ReportCategory; caseKey?: string };
 
 /** System notices that are never pushed: James reads them in the inbox or digest. */
 const INBOX_SYSTEM = new Set(['wake_chain_stopped']);
@@ -139,7 +141,10 @@ export function pushEligibility(db: Database.Database, event: GateEvent, nowMs: 
 
   if (event.source === 'routine_report') {
     if (event.category === 'log_only') return inbox('routine_log', 'the run marked this log only');
-    return push('routine_alert', `${event.scheduledTask ? 'scheduled task' : 'routine'} ${event.routineId} reported to James`, sha(`routine|${event.routineId}|${event.idempotencyKey}`), event.urgent);
+    const why = `${event.scheduledTask ? 'scheduled task' : 'routine'} ${event.routineId} reported to James`;
+    return event.caseKey
+      ? { ...push('routine_alert', why, sha(`routine-case|${event.routineId}|${event.caseKey.toLowerCase()}`), event.urgent), dedupeMs: REPORT_CASE_MS } as GateResult
+      : push('routine_alert', why, sha(`routine|${event.routineId}|${event.idempotencyKey}`), event.urgent);
   }
   if (event.source === 'notify') {
     return push('notify', 'a human in this chat directed telling James', sha(`notify|${id}|${event.idempotencyKey}`), event.urgent);
@@ -196,8 +201,8 @@ export function pushEligibility(db: Database.Database, event: GateEvent, nowMs: 
 }
 
 /** An earlier push-eligible event with the same key in the last 24 hours. */
-export function isDuplicate(db: Database.Database, dedupeKey: string, nowMs: number): boolean {
+export function isDuplicate(db: Database.Database, dedupeKey: string, nowMs: number, windowMs = DEDUPE_MS): boolean {
   return !!db.prepare(
     `SELECT 1 FROM james_push_events WHERE dedupe_key = ? AND created_at >= ? AND gate = 'push' LIMIT 1`,
-  ).get(dedupeKey, new Date(nowMs - DEDUPE_MS).toISOString());
+  ).get(dedupeKey, new Date(nowMs - windowMs).toISOString());
 }

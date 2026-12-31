@@ -1028,7 +1028,7 @@ describe('report_to_james (build #1351): routine runs set to report to James', (
   let rServer: Server;
   const items = () => fetchMock.mock.calls.flatMap((c) => JSON.parse(c[1].body).items ?? []);
   const report = (agent: string, body: Record<string, unknown>) => fetch(`${rBase}/api/james-notify/report`, {
-    method: 'POST', headers: { 'content-type': 'application/json', 'x-test-agent': agent }, body: JSON.stringify({ category: 'failure', ...body }),
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-test-agent': agent }, body: JSON.stringify({ category: 'failure', case_key: String(body.idempotency_key), ...body }),
   });
   const routine = (id: string, chat: string, flag: number, enabled = 1) => db.prepare(
     `INSERT INTO bot_routines (id, conversation_id, created_by, name, instructions, kind, schedule_json, timezone, enabled, report_to_james)

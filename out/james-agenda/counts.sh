@@ -12,3 +12,8 @@ select 'real' k,count(*) n,sum(not bot and not nxt and st not like 'waiting%') n
 select sb,count(*) n,sum(not bot and not nxt and st not like 'waiting%') no_next_step from o group by 1;
 select 'background' k,count(*) n,sum(side_chat_of is not null) side,sum(side_chat_of is null) automation from conversations where archived=0 and (side_chat_of is not null or channel='automation');
 select 'tasks untouched 7d' k,count(*) n from bot_tasks where status<>'done' and updated_at<datetime('now','-7 day');"
+
+# Official numbers once step 2 is live: the same SQL GET /api/james/agenda uses (backlog).
+sqlite3 -readonly -header -separator ' | ' "$DB" "
+select 'work records' k,coalesce(t.work_state,'(none)') state,count(*) n from james_threads t join conversations c on c.id=t.conversation_id
+ where c.archived=0 and c.side_chat_of is null and c.channel<>'automation' and not exists(select 1 from bot_registrations r where r.conversation_id=c.id and r.active=1) group by 2;" 2>/dev/null || true

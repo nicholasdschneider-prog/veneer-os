@@ -71,6 +71,14 @@ export function humanStartedTurn(db: Database.Database, conversationId: string |
   // Scheduled tasks and routines post as their owner without an origin.
   return !db.prepare("SELECT 1 FROM scheduled_task_runs WHERE conversation_id=? AND status IN ('queued','running')").get(conversationId);
 }
+/** A task a person asked for is due a day after its last status unless the bot says otherwise. */
+export const TASK_DUE_MS = 24 * 3_600_000;
+/** Who asked for the work the running turn is about: James through his API, the owner, another person, or a bot on its own. */
+export function taskRequester(db: Database.Database, conversationId: string | undefined): 'nick' | 'james' | 'person' | 'bot' {
+  if (!humanStartedTurn(db, conversationId)) return 'bot';
+  const turn = db.prepare("SELECT p.prompt, u.role FROM pending_turns p LEFT JOIN users u ON u.id=p.actor_user_id WHERE p.conversation_id=?").get(conversationId) as { prompt: string; role: string | null };
+  return turn.prompt.startsWith('[James link') ? 'james' : turn.role === 'owner' ? 'nick' : 'person';
+}
 export interface BotTaskRow {
   id: string;
   owner_conversation_id: string;
@@ -87,6 +95,8 @@ export interface BotTaskRow {
   created_at: string;
   updated_at: string;
   closed_at: string | null;
+  requested_by: 'nick' | 'james' | 'person' | 'bot' | null;
+  due_at: string | null;
 }
 export interface TaskActor { user: UserRow; conversationId?: string; executionConversationId?: string }
 
@@ -106,6 +116,7 @@ export const StatusInput = z.object({
   status_line: bounded(240).min(1),
   resources: z.array(resource).max(8).optional(),
   case_key: bounded(200).min(1).optional(),
+  due_at: z.string().datetime({ offset: true }).optional(),
   completion: z.object({ verified_by_readback: z.boolean(), readback: bounded(1000).min(1), unknown_effects: z.boolean() }).strict().optional(),
 }).strict();
 export const DiscussInput = z.object({ text: z.string().trim().min(1).max(12000), request_key: bounded(200).min(1), attachments: z.array(z.object({ name: bounded(300).min(1), reference: bounded(2000).optional() }).strict()).max(12).optional() }).strict();
@@ -286,6 +297,7 @@ export function createTaskService(db: Database.Database) {
       }
       db.transaction(() => {
         setStatusRow(t, status, line, { closed_by: closedBy, resources: p.resources });
+        if (p.due_at || t.due_at) db.prepare('UPDATE bot_tasks SET due_at=? WHERE id=?').run(new Date(p.due_at ?? Date.now() + TASK_DUE_MS).toISOString(), t.id);
         event(t.id, 'status', { from: t.status, to: status, status_line: line, completion: p.completion ?? null, refused }, actor);
       })();
       if (status !== 'working') schedule(t.owner_conversation_id);
@@ -408,8 +420,9 @@ export function createTaskService(db: Database.Database) {
 
   function insertTask(owner: ConversationRow, p: z.infer<typeof taskInput>, source: BotTaskRow['source'], actor: TaskActor): BotTaskRow {
     const id = crypto.randomUUID();
-    db.prepare('INSERT INTO bot_tasks(id,owner_conversation_id,title,brief,source,case_key,resources_json,created_by,status_line) VALUES(?,?,?,?,?,?,?,?,?)')
-      .run(id, owner.id, p.title, p.brief ?? '', source, p.case_key ?? null, JSON.stringify(p.resources ?? []), actor.user.id, 'Up next');
+    const requester = taskRequester(db, actor.executionConversationId ?? actor.conversationId);
+    db.prepare('INSERT INTO bot_tasks(id,owner_conversation_id,title,brief,source,case_key,resources_json,created_by,status_line,requested_by,due_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+      .run(id, owner.id, p.title, p.brief ?? '', source, p.case_key ?? null, JSON.stringify(p.resources ?? []), actor.user.id, 'Up next', requester, requester === 'nick' || requester === 'james' ? new Date(Date.now() + TASK_DUE_MS).toISOString() : null);
     const laneId = insertOwnerLane(db, owner, `Task · ${p.title}`.slice(0, 200));
     db.prepare('UPDATE bot_tasks SET task_conversation_id=? WHERE id=?').run(laneId, id);
     event(id, 'created', { source, case_key: p.case_key ?? null, ...(humanStartedTurn(db, actor.executionConversationId ?? actor.conversationId) ? { human_turn: true } : {}) }, actor);
@@ -424,6 +437,6 @@ export function createTaskService(db: Database.Database) {
 export function present(t: BotTaskRow) {
   let resourcesList: string[] = []; try { resourcesList = JSON.parse(t.resources_json); } catch { resourcesList = []; }
   return { id: t.id, owner_conversation_id: t.owner_conversation_id, title: t.title, brief: t.brief, status: t.status, source: t.source, task_conversation_id: t.task_conversation_id,
-    status_line: t.status_line, case_key: t.case_key, resources: resourcesList, closed_by: t.closed_by, created_at: t.created_at, updated_at: t.updated_at, closed_at: t.closed_at };
+    status_line: t.status_line, case_key: t.case_key, resources: resourcesList, closed_by: t.closed_by, created_at: t.created_at, updated_at: t.updated_at, closed_at: t.closed_at, requested_by: t.requested_by, due_at: t.due_at };
 }
 export type TaskService = ReturnType<typeof createTaskService>;

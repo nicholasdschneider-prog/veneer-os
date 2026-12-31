@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { NO_NEXT_STEP, type WorkRow } from './work.js';
 
 /**
  * James link thread registry. Every chat is a thread with an owner guess
@@ -18,7 +19,7 @@ export const JAMES_MARKER = '[James link';
 export const EXCERPT_MAX = 4000;
 /** The stamped ledger keeps the message text itself, up to this length. */
 
-export interface ThreadRow {
+export interface ThreadRow extends WorkRow {
   conversation_id: string;
   title: string | null;
   started_by: StartedBy;
@@ -262,6 +263,8 @@ export interface ListFilter {
   james?: boolean;
   /** true: only background chats; false: only real conversations. */
   background?: boolean;
+  /** Real conversations where nothing is set to happen and nobody was asked. */
+  noNextStep?: boolean;
   q?: string;
   limit?: number;
   offset?: number;
@@ -280,6 +283,7 @@ export function listThreads(db: Database.Database, filter: ListFilter): { total:
   if (filter.followed !== undefined) { where.push('t.followed = ?'); params.push(filter.followed ? 1 : 0); }
   if (filter.james) where.push("(t.started_by = 'james' OR t.followed = 1)");
   if (filter.background !== undefined) where.push(filter.background ? "(c.side_chat_of IS NOT NULL OR c.channel = 'automation')" : "(c.side_chat_of IS NULL AND c.channel <> 'automation')");
+  if (filter.noNextStep) where.push(NO_NEXT_STEP);
   if (filter.q) { where.push('(c.title LIKE ? OR t.conversation_id LIKE ?)'); params.push(`%${filter.q}%`, `${filter.q}%`); }
   const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
   const total = (db.prepare(`SELECT COUNT(*) AS n FROM james_threads t JOIN conversations c ON c.id = t.conversation_id ${clause}`).get(...params) as { n: number }).n;

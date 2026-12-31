@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type Database from 'better-sqlite3';
 import { getThread, listThreads, resolveThreadId, threadMessages, setFollowed, STARTED_BY, THREAD_STATUSES } from './registry.js';
 import type { JamesLink } from './service.js';
+import { ackAgenda, agenda, DEFAULT_DUE_MS, setWork, WORK_STATES, type WorkRow } from './work.js';
 import { createProjectFolder, deleteProjectFolder, FOLDER_NAME_MAX, FolderError, renameProjectFolder } from '../conversations/folders.js';
 import { JAMES_API_DOCS } from './docs.js';
 import { describeRule } from './ui/gateway.js';
@@ -73,6 +74,7 @@ const ListQuery = z.object({
   followed: z.enum(['0', '1', 'true', 'false']).optional(),
   james: z.enum(['1', 'true']).optional(),
   background: z.enum(['0', '1', 'true', 'false']).optional(),
+  no_next_step: z.enum(['1', 'true']).optional(),
   q: z.string().max(200).optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),
   offset: z.coerce.number().int().min(0).optional(),
@@ -102,12 +104,21 @@ const InboxQuery = z.object({
 });
 const InboxAckBody = z.object({ through: z.number().int().min(0) });
 const CancelBody = z.object({ reason: z.string().trim().max(500).optional() }).optional();
+/** A time with its zone, so "5 PM" can never be read in the wrong one. */
+const DueAt = z.string().datetime({ offset: true });
 const NewThreadBody = z.object({
   project_id: z.string().trim().min(1),
   folder_id: z.string().trim().min(1).nullable().optional(),
   title: z.string().trim().min(1).max(200),
   text: z.string().trim().min(1),
+  done_when: z.string().trim().min(1).max(500).optional(),
+  due_at: DueAt.optional(),
 });
+const WorkBody = z.object({
+  state: z.enum(WORK_STATES).optional(), owner: z.enum(['veneer', 'james', 'nick']).optional(), next_action: z.string().trim().min(1).max(300).optional(),
+  due_at: DueAt.optional(), done_when: z.string().trim().min(1).max(500).nullable().optional(),
+}).strict().refine((b) => Object.keys(b).length > 0);
+const AckBody = z.object({ item_id: z.string().trim().min(8).max(300), hours: z.number().min(1).max(24 * 14).optional(), note: z.string().trim().max(500).optional() });
 const BotMessageBody = z.object({ text: z.string().trim().min(1), expected_turn: z.number().int().min(0).optional(), approved_action: ApprovedActionBody.optional() });
 const StatusBody = z.object({ expected_turn: z.number().int().min(0).optional() }).optional();
 const FollowBody = z.object({ follow: z.boolean() });
@@ -198,14 +209,41 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
       const missingProject = body.error.issues.some((issue) => issue.path[0] === 'project_id');
       res.status(400).json(missingProject
         ? { ok: false, error: 'project_id_required', detail: 'project_id is required: pass a Workspace project id from GET /projects so the thread gets that project\'s tools.' }
-        : { ok: false, error: 'project_id, title and text are required' });
+        : { ok: false, error: 'project_id, title and text are required; done_when and due_at (ISO time with zone) are optional' });
       return;
     }
-    void link.createThread({ projectId: body.data.project_id, folderId: body.data.folder_id, title: body.data.title, text: body.data.text }).then((result) => {
+    void link.createThread({ projectId: body.data.project_id, folderId: body.data.folder_id, title: body.data.title, text: body.data.text, doneWhen: body.data.done_when, dueAt: body.data.due_at }).then((result) => {
       if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
       const { status_code, ...rest } = result;
       res.status(status_code).json(rest);
     }).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));
+  });
+
+  /** What needs James now, in one cheap read, and the two backlog numbers. */
+  router.get('/agenda', (_req, res) => { res.json({ ok: true, ...agenda(db, link.nowMs(), link.apiBase()) }); });
+  router.post('/agenda/ack', (req, res) => {
+    const body = AckBody.safeParse(req.body);
+    if (!body.success) { res.status(400).json({ ok: false, error: 'item_id is required; hours (1-336, default 24) and note are optional' }); return; }
+    res.json({ ok: true, ...ackAgenda(db, body.data.item_id, body.data.hours ?? 24, body.data.note ?? null, link.nowMs()) });
+  });
+  router.post('/threads/:id/work', (req, res) => {
+    const body = WorkBody.safeParse(req.body);
+    if (!body.success) { res.status(400).json({ ok: false, error: `send at least one of state (${WORK_STATES.join(', ')}), owner (veneer, james, nick), next_action, due_at (ISO time with zone), done_when` }); return; }
+    const id = resolveThreadId(db, req.params.id);
+    const thread = id ? getThread(db, id) : undefined;
+    if (!id || !thread) { res.status(404).json({ ok: false, error: 'thread_not_found' }); return; }
+    if (thread.conversation_archived || thread.background) { res.status(409).json({ ok: false, error: thread.conversation_archived ? 'thread_archived' : 'background_chat' }); return; }
+    const { state, owner, next_action, due_at, done_when } = body.data;
+    const work_state = state ?? thread.work_state ?? 'working';
+    const patch: Partial<WorkRow> & { work_state: typeof work_state } = {
+      work_state, work_question: thread.work_question, work_answer: thread.work_answer, work_nick_message: thread.work_nick_message,
+      next_action: next_action ?? thread.next_action, due_at: due_at ? new Date(due_at).toISOString() : thread.due_at,
+      ...(owner ? { work_owner: owner } : {}), ...(done_when !== undefined ? { done_when } : {}),
+    };
+    if (work_state !== 'finished' && !patch.next_action) { res.status(400).json({ ok: false, error: 'next_action is required: this thread has none yet' }); return; }
+    if (work_state !== 'finished' && !patch.due_at) patch.due_at = new Date(link.nowMs() + DEFAULT_DUE_MS).toISOString();
+    setWork(db, id, patch, 'james', link.nowMs());
+    res.json({ ok: true, thread: link.summary(getThread(db, id)!) });
   });
 
   router.get('/bots', (_req, res) => { res.json({ ok: true, bots: link.bots() }); });
@@ -237,6 +275,7 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
       followed: q.followed === undefined ? undefined : q.followed === '1' || q.followed === 'true',
       james: !!q.james,
       background: q.background === undefined ? undefined : q.background === '1' || q.background === 'true',
+      noNextStep: !!q.no_next_step,
       q: q.q,
       limit: q.limit,
       offset: q.offset,

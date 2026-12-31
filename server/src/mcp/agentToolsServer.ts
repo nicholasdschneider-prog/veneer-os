@@ -416,7 +416,7 @@ const TOOLS: ToolDef[] = [
   {
     name: 'mark_james_update',
     description:
-      'In a thread James started or follows, or when answering his message, say where the work stands. Call it once, right before your final message of the turn; that message is then pushed to James with this outcome. finished: what he asked for is done. needs_james: he must answer or do something. needs_nick: only Nick can decide; pass question and recommended_answer, or, as a registered bot, first raise_decision with a recommended choice. Refused without them. still_working: nothing for anyone to do yet, James is not pushed. If something is for Nick (a finished milestone, images, a question), write nick_message as one plain message James can send as it is, and list the files in attachments; James receives them as links he can open. An unmarked message is pushed to James as it is. Never use still_working to hide a problem or a question.',
+      'Record where this conversation stands, once, right before your final message of the turn. In a thread James started or follows, or when answering his message, that message is then pushed to James with this outcome; in any other conversation nothing is pushed, it only keeps the record true. finished: what he asked for is done. needs_james: he must answer or do something. needs_nick: only Nick can decide; pass question and recommended_answer, or, as a registered bot, first raise_decision with a recommended choice. Refused without them. still_working: work goes on or waits on an outside party; give next_action and due_at (James is not pushed). If something is for Nick (a finished milestone, images, a question), write nick_message as one plain message James can send as it is, and list the files in attachments; James receives them as links he can open. An unmarked message is pushed to James as it is. Never use still_working to hide a problem or a question.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -424,6 +424,10 @@ const TOOLS: ToolDef[] = [
         nick_message: { type: 'string', description: 'One ready-to-send message for Nick, in plain words, with the recommended answer if it asks something. Omit when nothing is for Nick.' },
         question: { type: 'string', description: 'For needs_nick in an ordinary chat: one plain question Nick can answer.' },
         recommended_answer: { type: 'string', description: 'For needs_nick in an ordinary chat: what you recommend, and why in a few words.' },
+        next_action: { type: 'string', description: 'What happens next, in one plain sentence. Needed for still_working unless a wake-up or build is already set here.' },
+        due_at: { type: 'string', description: 'When the next step is due, ISO time with its zone, for example 2027-01-02T10:00:00-05:00. Default: the next wake-up, else 24 hours.' },
+        done_when: { type: 'string', description: 'What finished means for this work, when it is not already recorded.' },
+        waiting_on: { type: 'string', enum: ['outside'], description: 'With still_working: a vendor, customer or other outside party must act.' },
         decision_id: { type: 'string', description: 'For needs_nick from a registered bot: the open card. Omit when this chat has exactly one.' },
         attachments: {
           type: 'array', maxItems: 20, description: 'Files James or Nick should get.',
@@ -443,6 +447,7 @@ const TOOLS: ToolDef[] = [
         text: { type: 'string', description: 'The self-contained report for James.' },
         idempotency_key: { type: 'string', description: 'Stable key, 8-200 printable characters, for example tess-voice-20261222-call-3f2a.' },
         category: { type: 'string', enum: ['failure', 'customer_send_stuck', 'address_problem', 'promised_milestone', 'log_only'], description: 'failure: something is broken now. A call or check that went fine, was handled, or needs nobody is log_only.' },
+        case_key: { type: 'string', description: 'Required unless log_only: names the problem, not the run, for example 8P96UP-dropped-goodbye. The same problem is pushed once in 7 days; reuse the key while it stays open.' },
         urgent_for_nick: { type: 'string', enum: ['money', 'customer', 'phone', 'order', 'outage'], description: 'Only for a money, customer, phone or order failure, or an outage, that Nick must see now.' },
       },
       required: ['text', 'idempotency_key', 'category'],
@@ -1453,14 +1458,14 @@ async function callTool(
     if (name === 'mark_james_update') {
       const result = await callApi('/api/james-notify/mark', {
         method: 'POST',
-        body: JSON.stringify(Object.fromEntries(['outcome', 'nick_message', 'question', 'recommended_answer', 'decision_id', 'attachments'].filter((key) => args[key] !== undefined).map((key) => [key, args[key]]))),
+        body: JSON.stringify(Object.fromEntries(['outcome', 'nick_message', 'question', 'recommended_answer', 'decision_id', 'attachments', 'next_action', 'due_at', 'done_when', 'waiting_on'].filter((key) => args[key] !== undefined).map((key) => [key, args[key]]))),
       });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }
     if (name === 'report_to_james') {
       const result = await callApi('/api/james-notify/report', {
         method: 'POST',
-        body: JSON.stringify({ text: args.text, idempotency_key: args.idempotency_key, category: args.category, ...(args.urgent_for_nick === undefined ? {} : { urgent_for_nick: args.urgent_for_nick }) }),
+        body: JSON.stringify({ text: args.text, idempotency_key: args.idempotency_key, category: args.category, ...(args.case_key === undefined ? {} : { case_key: args.case_key }), ...(args.urgent_for_nick === undefined ? {} : { urgent_for_nick: args.urgent_for_nick }) }),
       });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }

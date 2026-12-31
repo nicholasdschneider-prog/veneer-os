@@ -157,7 +157,7 @@ describe('mark_james_update', () => {
   });
   it('still_working is recorded only, and a mark never leaks into the next turn', async () => {
     let t = start(T, 'wakeup');
-    await mark(T, { outcome: 'still_working' });
+    await mark(T, { outcome: 'still_working', next_action: 'Check the first order' });
     await finish(T, t, 'Checked; nothing yet. Is it late?');
     expect(kinds().filter((k: string) => k !== 'decision_closed')).toEqual([]);
     expect(getThread(db, T)!.status).toBe('waiting_on_veneer');
@@ -168,12 +168,13 @@ describe('mark_james_update', () => {
   });
   it('only works in the chat James reads', async () => {
     start(NICK);
-    expect(await mark(NICK, { outcome: 'finished' })).toMatchObject({ http: 403 });
+    expect(await mark(NICK, { outcome: 'finished' })).toMatchObject({ ok: true, next: expect.stringContaining('nothing is pushed') });
     expect(await mark(T, { outcome: 'finished' }, LANE)).toMatchObject({ http: 403 });
     expect(await mark(T, { outcome: 'finished', attachments: [{ path: '/etc/hosts' }] })).toMatchObject({ http: 400, error: 'attachment_refused' });
     expect(await mark(T, { outcome: 'maybe' })).toMatchObject({ http: 400 });
     expect(jamesThreadNote(db, T)).toContain('mark_james_update');
-    expect([NICK, LANE, RUN].map((id) => jamesThreadNote(db, id))).toEqual([null, null, null]);
+    expect(jamesThreadNote(db, NICK)).toContain('nothing is pushed');
+    expect([LANE, RUN].map((id) => jamesThreadNote(db, id))).toEqual([null, null]);
   });
   it('sends one item per thread, the latest, with earlier messages inside it', async () => {
     await finish(T, start(T), 'Part one is in.');

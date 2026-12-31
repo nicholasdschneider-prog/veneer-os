@@ -15,6 +15,7 @@ export interface OutcomeAttachment { path: string; label: string | null }
 export interface OutcomeRow {
   id: number; conversation_id: string; turn_id: string | null; outcome: Outcome;
   nick_message: string | null; question: string | null; recommended_answer: string | null; decision_id: string | null; attachments_json: string; created_at: string;
+  next_action: string | null; due_at: string | null; done_when: string | null; waiting_on: 'outside' | null;
 }
 
 /** A mark made this long ago cannot belong to the turn that just ended. */
@@ -22,10 +23,11 @@ export const OUTCOME_WINDOW_MS = 6 * 3_600_000;
 
 export function saveOutcome(db: Database.Database, input: {
   conversationId: string; turnId: string | null; outcome: Outcome; nickMessage: string | null; question: string | null; recommendedAnswer: string | null; decisionId: string | null; attachments: OutcomeAttachment[];
+  nextAction?: string | null; dueAt?: string | null; doneWhen?: string | null; waitingOn?: 'outside' | null;
 }, nowMs: number): number {
   return Number(db.prepare(
-    'INSERT INTO james_turn_outcomes (conversation_id, turn_id, outcome, nick_message, question, recommended_answer, decision_id, attachments_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-  ).run(input.conversationId, input.turnId, input.outcome, input.nickMessage, input.question, input.recommendedAnswer, input.decisionId, JSON.stringify(input.attachments), iso(nowMs)).lastInsertRowid);
+    'INSERT INTO james_turn_outcomes (conversation_id, turn_id, outcome, nick_message, question, recommended_answer, decision_id, attachments_json, created_at, next_action, due_at, done_when, waiting_on) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(input.conversationId, input.turnId, input.outcome, input.nickMessage, input.question, input.recommendedAnswer, input.decisionId, JSON.stringify(input.attachments), iso(nowMs), input.nextAction ?? null, input.dueAt ?? null, input.doneWhen ?? null, input.waitingOn ?? null).lastInsertRowid);
 }
 
 /** The last mark made in the turn that just ended. Every open mark in the chat is used up, so none leaks into a later turn. */
@@ -66,10 +68,14 @@ export function linkedPaths(markdown: string): OutcomeAttachment[] {
 /** What every turn in a James thread is told, so its last message is marked. */
 export function jamesThreadNote(db: Database.Database, conversationId: string): string | null {
   const row = db.prepare(
-    `SELECT 1 FROM james_threads t JOIN conversations c ON c.id = t.conversation_id
-      WHERE t.conversation_id = ? AND t.started_by = 'james' AND c.channel <> 'automation' AND c.side_chat_of IS NULL`,
-  ).get(conversationId);
+    `SELECT t.started_by FROM james_threads t JOIN conversations c ON c.id = t.conversation_id
+      WHERE t.conversation_id = ? AND c.channel <> 'automation' AND c.side_chat_of IS NULL
+        AND NOT EXISTS (SELECT 1 FROM bot_registrations r WHERE r.conversation_id = c.id AND r.active = 1)`,
+  ).get(conversationId) as { started_by: string } | undefined;
+  if (row && row.started_by !== 'james') {
+    return 'Right before your final message, record where this conversation stands with mark_james_update (nothing is pushed): finished when what was asked is done, needs_nick with question and recommended_answer when Nick must decide, or still_working with next_action and due_at when work goes on. Do not mention it in your message.';
+  }
   return row
-    ? 'James started this thread and is told about it by push. Right before your final message, call mark_james_update once: finished, needs_james, needs_nick (with question and recommended_answer; a registered bot raises its decision card instead) or still_working (James is not pushed). If something is for Nick, such as finished images or a question, put one ready-to-send message in nick_message and list the files in attachments. An unmarked message is pushed to James as it is.'
+    ? 'James started this thread and is told about it by push. Right before your final message, call mark_james_update once: finished, needs_james, needs_nick (with question and recommended_answer; a registered bot raises its decision card instead) or still_working with next_action and due_at (James is not pushed; add waiting_on outside when a vendor or customer must act). If something is for Nick, such as finished images or a question, put one ready-to-send message in nick_message and list the files in attachments. An unmarked message is pushed to James as it is.'
     : null;
 }
