@@ -1,0 +1,18 @@
+2026-12-31T21:19:18Z
+k | n | no_next_step | stale14
+real | 93 | 61 | 1
+sb | n | no_next_step
+bot | 19 | 8
+james | 51 | 34
+nick | 23 | 19
+k | n | side | automation
+background | 1392 | 709 | 683
+k | n
+tasks untouched 7d | 392
+k | state | n
+work records | (none) | 7
+work records | finished | 19
+work records | waiting_james | 10
+work records | waiting_nick | 36
+work records | waiting_outside | 6
+work records | working | 4
