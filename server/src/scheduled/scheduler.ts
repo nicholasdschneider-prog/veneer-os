@@ -1,3 +1,4 @@
+import type { TaskGate } from '../tokenGovernor/precheck.js';
 import { purchaseDecisionHolds } from '../botWorkflows/purchaseHolds.js';
 import { purchaseBinding, pendingPurchaseBatch, purchaseExcludedOrderSql, purchaseExcludedOrders } from '../botWorkflows/purchaseEvents.js';
 import crypto from 'node:crypto';
@@ -40,6 +41,7 @@ export function createScheduledTaskScheduler({
   tickMs = 15_000,
   now = () => new Date(),
   canDispatch = () => true,
+  precheck,
   log = console,
 }: {
   db: Database.Database;
@@ -47,6 +49,8 @@ export function createScheduledTaskScheduler({
   tickMs?: number;
   now?: () => Date;
   canDispatch?: () => boolean;
+  /** A free look before a timed run starts a bot; event and manual runs never wait for it. */
+  precheck?: (task: ScheduledTaskRow) => TaskGate;
   log?: Pick<Console, 'warn' | 'error'>;
 }): ScheduledTaskScheduler {
   let timer: NodeJS.Timeout | null = null;
@@ -108,13 +112,13 @@ export function createScheduledTaskScheduler({
     ).run(next?.toISOString() ?? null, scheduledFor.toISOString(), next ? task.enabled : 0, task.id);
   }
 
-  function recordSkipped(task: ScheduledTaskRow, scheduledFor: Date): void {
+  function recordSkipped(task: ScheduledTaskRow, scheduledFor: Date, reason = 'Previous run still active'): void {
     const tx = db.transaction(() => {
       db.prepare(
         `INSERT OR IGNORE INTO scheduled_task_runs
          (id, scheduled_task_id, scheduled_for, trigger, status, error, finished_at)
-         VALUES (?, ?, ?, 'scheduled', 'skipped', 'Previous run still active', datetime('now'))`,
-      ).run(crypto.randomUUID(), task.id, scheduledFor.toISOString());
+         VALUES (?, ?, ?, 'scheduled', 'skipped', ?, datetime('now'))`,
+      ).run(crypto.randomUUID(), task.id, scheduledFor.toISOString(), reason);
       advance(task, scheduledFor);
     });
     tx();
@@ -249,7 +253,10 @@ export function createScheduledTaskScheduler({
       for (const task of due) {
         if (!canDispatch()) break;
         const scheduledFor = new Date(task.next_run_at!);
-        launch(task, scheduledFor, 'scheduled');
+        const gate = precheck?.(task) ?? null;
+        if (gate?.action === 'wait') continue;
+        if (gate?.action === 'skip') { recordSkipped(task, scheduledFor, gate.reason); continue; }
+        if (launch(task, scheduledFor, 'scheduled').ok) gate?.started();
       }
       processEvents();
       const purchases=db.prepare("SELECT task_id,source_id FROM purchase_event_batches WHERE status='pending' ORDER BY created_at LIMIT 20").all() as {task_id:string;source_id:string}[];

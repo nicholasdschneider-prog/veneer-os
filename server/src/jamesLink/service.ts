@@ -644,7 +644,13 @@ export class JamesLink {
   private async autoArchive(now: number) {
     const due = this.db.prepare(
       `SELECT conversation_id FROM james_threads
-        WHERE status = 'done' AND last_activity <= ? AND COALESCE(done_at, last_activity) <= ?`,
+        WHERE status = 'done' AND last_activity <= ? AND COALESCE(done_at, last_activity) <= ?
+          -- Archiving cancels wake-ups, so a chat with something still to come stays (a 30-day review was nearly lost, Dec 31, 2026).
+          AND NOT EXISTS (SELECT 1 FROM conversation_wakeups w WHERE w.conversation_id = james_threads.conversation_id AND w.status = 'pending')
+          AND NOT EXISTS (SELECT 1 FROM queued_messages q WHERE q.conversation_id = james_threads.conversation_id)
+          AND NOT EXISTS (SELECT 1 FROM build_queue b WHERE b.conversation_id = james_threads.conversation_id AND b.status IN ('queued', 'running', 'failed', 'stopped'))
+          AND NOT EXISTS (SELECT 1 FROM bot_decisions d WHERE d.conversation_id = james_threads.conversation_id AND d.state IN ('needs_input', 'action_pending', 'running', 'blocked'))
+          AND NOT EXISTS (SELECT 1 FROM james_promises p WHERE p.conversation_id = james_threads.conversation_id AND p.state IN ('pending', 'ready'))`,
     ).all(iso(now - AUTO_ARCHIVE_MS), iso(now - AUTO_ARCHIVE_MS)) as { conversation_id: string }[];
     for (const { conversation_id: id } of due) {
       if ((await this.deps.statusOf(id).catch(() => 'idle')) === 'working') continue;

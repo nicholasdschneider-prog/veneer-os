@@ -26,7 +26,7 @@ const ForceSlots = z.object({
 });
 const Common = { maxSkipMinutes: z.number().int().min(30).max(240).default(180), forceSlots: ForceSlots.optional() };
 export const PrecheckConfig = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('http_json'), urls: z.array(z.string().url()).min(1).max(5), secret: SecretRef.optional(), ...Common }),
+  z.object({ kind: z.literal('http_json'), urls: z.array(z.string().url()).min(1).max(5), secret: SecretRef.optional(), ignoreKeys: z.array(z.string().min(1)).max(20).optional(), ...Common }),
   z.object({ kind: z.literal('gmail'), connectorIds: z.array(z.number().int().positive()).min(1).max(6), query: z.string().min(1), ...Common }),
   z.object({
     kind: z.literal('local'),
@@ -44,6 +44,11 @@ export type GateDecision =
   | { action: 'skip'; reason: string }
   | { action: 'coalesce'; reason: string }
   | { action: 'defer'; until: Date; reason: string };
+
+export type TaskGate =
+  | { action: 'run'; reason: string; started: () => void }
+  | { action: 'wait' }
+  | { action: 'skip'; reason: string };
 
 export interface ComposioExecute {
   (apiKey: string, sessionId: string, slug: string, args: Record<string, unknown>): Promise<{ data?: unknown; error?: unknown; successful?: boolean }>;
@@ -71,6 +76,7 @@ const REPEAT_MIN_DELIVERIES = 3;
 const SPACING_MS = 30 * 60_000;
 const SPACING_OVER_BUDGET_MS = 60 * 60_000;
 const OVER_BUDGET_MAX_SKIP_MINUTES = 240;
+const BLOCKED_SKIP_MINUTES = 30;
 /** Response fields that change without anything new happening. */
 const VOLATILE_KEY = /^(now|generatedAt|generated_at|fetchedAt|fetched_at|serverTime|server_time|requestId|request_id|age\w*|\w*Ago|elapsed\w*|expiresAt|expires_at)$/i;
 
@@ -80,12 +86,12 @@ function hash(value: unknown): string {
   return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 }
 
-export function stripVolatile(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stripVolatile);
+export function stripVolatile(value: unknown, ignore: readonly string[] = []): unknown {
+  if (Array.isArray(value)) return value.map((item) => stripVolatile(item, ignore));
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      if (!VOLATILE_KEY.test(key)) out[key] = stripVolatile((value as Record<string, unknown>)[key]);
+      if (!VOLATILE_KEY.test(key) && !ignore.includes(key)) out[key] = stripVolatile((value as Record<string, unknown>)[key], ignore);
     }
     return out;
   }
@@ -139,7 +145,7 @@ export function createWakeGovernor(deps: WakeGovernorDeps) {
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      bodies.push(stripVolatile(await res.json()));
+      bodies.push(stripVolatile(await res.json(), config.ignoreKeys));
     }
     return hash(bodies);
   }
@@ -293,7 +299,57 @@ export function createWakeGovernor(deps: WakeGovernorDeps) {
     return { action: 'defer', until, reason: `fired ${recent.length} times in 3 hours with nothing new` };
   }
 
+  /**
+   * The same free check for a scheduled automation. 'run' carries `started`, to
+   * be called once the run really launched, so a change seen while an older run
+   * was still going is not lost. Every doubt runs.
+   */
+  function gateTask(task: { id: string; next_run_at: string | null }): TaskGate {
+    const run = (reason: string): TaskGate => ({ action: 'run', reason, started: () => {} });
+    try {
+      const stored = db.prepare('SELECT * FROM scheduled_task_prechecks WHERE task_id = ? AND enabled = 1').get(task.id) as
+        | { config_json: string; last_signature: string | null; last_full_run_at: string | null } | undefined;
+      if (!stored) return run('no_precheck');
+      const parsed = PrecheckConfig.safeParse(JSON.parse(stored.config_json));
+      if (!parsed.success) return run('invalid_config');
+      const key = `task:${task.id}:${task.next_run_at}`;
+      const probe = probes.get(key);
+      if (!probe) { startProbe(key, parsed.data); return { action: 'wait' }; }
+      if (!probe.result) {
+        if (Date.now() - probe.startedAt < timeoutMs + 5_000) return { action: 'wait' };
+        probe.result = { ok: false, error: 'probe timed out' };
+      }
+      probes.delete(key);
+      const result = probe.result;
+      const at = now();
+      const full = (reason: string): TaskGate => ({
+        action: 'run', reason,
+        started: () => {
+          db.prepare('UPDATE scheduled_task_prechecks SET last_signature = ?, last_checked_at = ?, last_full_run_at = ?, last_reason = ?, last_error = ? WHERE task_id = ?')
+            .run(result.ok ? result.signature : null, at.toISOString(), at.toISOString(), reason, result.ok ? null : result.error, task.id);
+        },
+      });
+      if (!result.ok) return full('probe_failed');
+      if (!stored.last_full_run_at) return full('first_run');
+      if (result.signature !== stored.last_signature) return full('changed');
+      // A run that did not finish cleanly may have left the work undone.
+      const last = db.prepare(
+        `SELECT r.status, p.outcome FROM scheduled_task_runs r LEFT JOIN purchase_worker_passes p ON p.run_id = r.id
+          WHERE r.scheduled_task_id = ? AND r.status <> 'skipped' ORDER BY r.started_at DESC, r.rowid DESC LIMIT 1`,
+      ).get(task.id) as { status: string; outcome: string | null } | undefined;
+      if (last?.status !== 'completed' || last.outcome === 'unknown') return full('last_run_not_clean');
+      // A blocked pass usually waits on an answer, but it can be a passing fault: look again sooner.
+      const maxSkip = last.outcome === 'blocked' ? Math.min(BLOCKED_SKIP_MINUTES, parsed.data.maxSkipMinutes) : parsed.data.maxSkipMinutes;
+      if (at.getTime() - Date.parse(stored.last_full_run_at) >= maxSkip * 60_000) return full('max_skip_reached');
+      db.prepare("UPDATE scheduled_task_prechecks SET last_checked_at = ?, last_reason = 'unchanged', last_error = NULL, skips = skips + 1 WHERE task_id = ?").run(at.toISOString(), task.id);
+      return { action: 'skip', reason: 'Nothing changed since the last run' };
+    } catch {
+      return run('gate_error');
+    }
+  }
+
   return {
+    gateTask,
     /** Synchronous decision for one due wake; probes run in the background between ticks. */
     gate(row: ConversationWakeupRow, conv: ConversationRow): GateDecision {
       // Forget probes for wakes that were cancelled or fired elsewhere meanwhile.

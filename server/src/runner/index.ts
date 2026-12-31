@@ -161,7 +161,6 @@ const canDispatchBackground = createBackgroundAdmission(db, Number(process.env.V
 // Keep the published disk floor fresh even when nothing is waiting to dispatch.
 // ignoreActiveLimit only reads the disk; it never changes admission state.
 setInterval(() => canDispatchBackground({ ignoreActiveLimit: true }), 60_000).unref();
-const scheduled = createScheduledTaskScheduler({ db, manager, tickMs: 2_000, canDispatch: canDispatchBackground });
 // Token governor: cheap prechecks before background wakes reach the model.
 // Credentials are read at use time and passed straight to the probe request.
 const governorDoppler = enableProjectDopplerCli(config.dataDir, { ...process.env });
@@ -170,6 +169,7 @@ const wakeGovernor = createWakeGovernor({
   readSecret: async (ref) => (await readSecretValue({ db, projectDopplerCli: governorDoppler }, ref)).value,
   composioApiKey: () => effectiveApiKey('composio', secrets, config, doppler).value,
 });
+const scheduled = createScheduledTaskScheduler({ db, manager, tickMs: 2_000, canDispatch: canDispatchBackground, precheck: (task) => wakeGovernor.gateTask(task) });
 const wakeups = createConversationWakeupScheduler({ db, manager, bus: manager.bus, tickMs: 2_000, governor: wakeGovernor,
   chatStatusFailed: id => manager.statusOf(id) === 'failed',
   // A dependency reply must still reach its parent at capacity. Ordinary

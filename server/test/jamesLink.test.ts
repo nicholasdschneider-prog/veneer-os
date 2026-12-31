@@ -287,7 +287,11 @@ describe('close, archive and email commands', () => {
 
   it('auto-archives done threads after 7 quiet days', async () => {
     await api(`/api/james/threads/${B}/close`, { method: 'POST' });
+    db.prepare("INSERT INTO conversation_wakeups (id, conversation_id, wake_key, reason, scheduled_for) VALUES ('w-review', ?, 'review', '30-day review', '2027-06-01T00:00:00Z')").run(B);
     clock += 8 * 24 * 3_600_000;
+    await link.tick();
+    expect(getThread(db, B)!.status).toBe('done'); // a review is still to come
+    db.prepare("UPDATE conversation_wakeups SET status = 'cancelled' WHERE id = 'w-review'").run();
     await link.tick();
     expect(getThread(db, B)!.status).toBe('archived');
   });

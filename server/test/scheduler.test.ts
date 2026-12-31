@@ -5,6 +5,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { migrate } from '../src/db/migrate.js';
 import type { ConversationRow } from '../src/db/db.js';
+import { createWakeGovernor } from '../src/tokenGovernor/precheck.js';
 import { createScheduledTaskScheduler, type ScheduledTaskScheduler } from '../src/scheduled/scheduler.js';
 
 const MIGRATIONS = path.join(path.dirname(fileURLToPath(import.meta.url)), '../src/db/migrations');
@@ -214,5 +215,87 @@ describe('scheduled task runner', () => {
 
     scheduler.tick();
     expect(posted).toHaveLength(1);
+  });
+});
+
+describe('a free check before a timed run (build #1505)', () => {
+  const url = 'https://orders.example.com/queue';
+  let clock: Date;
+  let body: unknown;
+  let status: number;
+  const fetchImpl = vi.fn(async () => new Response(JSON.stringify(body), { status }));
+  const runs = () => db.prepare("SELECT status, error FROM scheduled_task_runs ORDER BY rowid").all() as { status: string; error: string | null }[];
+  const check = () => db.prepare('SELECT last_reason, last_error, skips FROM scheduled_task_prechecks').get();
+  /** One due slot: the first tick starts the look, a later one acts on it. */
+  async function slot(minutes: number) {
+    clock = new Date(clock.getTime() + minutes * 60_000);
+    db.prepare('UPDATE scheduled_tasks SET next_run_at = ?').run(clock.toISOString());
+    scheduler.tick();
+    await new Promise((r) => setTimeout(r, 5));
+    scheduler.tick();
+  }
+  const finish = (outcome?: string) => {
+    const run = db.prepare("SELECT id, conversation_id FROM scheduled_task_runs WHERE status = 'running'").get() as { id: string; conversation_id: string };
+    db.prepare("UPDATE scheduled_task_runs SET status = 'completed' WHERE id = ?").run(run.id);
+    if (outcome) db.prepare("INSERT INTO purchase_worker_passes VALUES (?, ?, ?, NULL, '2026')").run(run.id, run.conversation_id, outcome);
+  };
+  beforeEach(() => {
+    clock = NOW; body = { checkedAt: 1, hours: 1, eligible: [] }; status = 200; fetchImpl.mockClear();
+    const governor = createWakeGovernor({ db, readSecret: async () => 'x', composioApiKey: () => null, fetchImpl: fetchImpl as never, now: () => clock });
+    scheduler.stop();
+    scheduler = createScheduledTaskScheduler({ db, now: () => clock, precheck: (task) => governor.gateTask(task),
+      manager: { bus, postMessage: (conv, text, actorUserId) => posted.push({ conv, text, actorUserId }) }, log: { warn: vi.fn(), error: vi.fn() } });
+    insertTask({ schedule: { type: 'cron', expression: '*/15 * * * *' } });
+    db.prepare('INSERT INTO scheduled_task_prechecks (task_id, config_json) VALUES (?, ?)').run('task-1', JSON.stringify({ kind: 'http_json', urls: [url], ignoreKeys: ['checkedAt', 'hours'], maxSkipMinutes: 60 }));
+  });
+
+  it('skips while nothing changed, runs on a change, and runs at least hourly', async () => {
+    await slot(0); finish();
+    body = { checkedAt: 2, hours: 2, eligible: [] };
+    await slot(15);
+    expect([posted.length, check()]).toEqual([1, { last_reason: 'unchanged', last_error: null, skips: 1 }]);
+    expect(runs().at(-1)).toEqual({ status: 'skipped', error: 'Nothing changed since the last run' });
+    body = { checkedAt: 3, hours: 2, eligible: [{ order: 1 }] };
+    await slot(15); finish();
+    expect(posted).toHaveLength(2);
+    await slot(15); await slot(15); await slot(15);
+    expect(posted).toHaveLength(2);
+    await slot(15);
+    expect([posted.length, (check() as { last_reason: string }).last_reason]).toEqual([3, 'max_skip_reached']);
+  });
+  it('never skips after a failed look or an unknown or failed run, and only once after a blocked one', async () => {
+    status = 503;
+    await slot(0); finish('clear');
+    expect(check()).toMatchObject({ last_reason: 'probe_failed', last_error: 'HTTP 503' });
+    status = 200;
+    await slot(15); finish('blocked');
+    await slot(15);
+    expect(posted).toHaveLength(2);
+    await slot(15); finish('unknown');
+    expect([posted.length, (check() as { last_reason: string }).last_reason]).toEqual([3, 'max_skip_reached']);
+    await slot(15);
+    expect([posted.length, (check() as { last_reason: string }).last_reason]).toEqual([4, 'last_run_not_clean']);
+    db.prepare("UPDATE scheduled_task_runs SET status = 'failed' WHERE status = 'running'").run();
+    await slot(15);
+    expect(posted).toHaveLength(5);
+  });
+  it('keeps a change seen while the previous run was still going', async () => {
+    await slot(0);
+    body = { eligible: [{ order: 2 }] };
+    await slot(15); // still running: skipped as before
+    expect(runs().at(-1)).toEqual({ status: 'skipped', error: 'Previous run still active' });
+    finish();
+    await slot(15);
+    expect([posted.length, (check() as { last_reason: string }).last_reason]).toEqual([2, 'changed']);
+  });
+  it('does not hold a manual run, another task, or a task whose check is off', async () => {
+    await slot(0); finish();
+    clock = new Date(clock.getTime() + 60_000);
+    expect(scheduler.runNow('task-1').ok).toBe(true); finish();
+    insertTask({ id: 'task-2', schedule: { type: 'cron', expression: '*/15 * * * *' } });
+    db.prepare('UPDATE scheduled_task_prechecks SET enabled = 0').run();
+    fetchImpl.mockClear();
+    await slot(15);
+    expect([posted.length, fetchImpl.mock.calls.length]).toEqual([4, 0]);
   });
 });
