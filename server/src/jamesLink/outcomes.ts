@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import { decisionBrief } from '../brockRelay/relay.js';
 import type { Decision } from '../bots/service.js';
 import { iso } from './registry.js';
+import { openPromises } from './followThrough.js';
 
 /**
  * Where a James thread stands, stated by the bot (mark_james_update) instead
@@ -15,7 +16,7 @@ export interface OutcomeAttachment { path: string; label: string | null }
 export interface OutcomeRow {
   id: number; conversation_id: string; turn_id: string | null; outcome: Outcome;
   nick_message: string | null; question: string | null; recommended_answer: string | null; decision_id: string | null; attachments_json: string; created_at: string;
-  next_action: string | null; due_at: string | null; done_when: string | null; waiting_on: 'outside' | null;
+  next_action: string | null; due_at: string | null; done_when: string | null; waiting_on: 'outside' | null; promises_json: string;
 }
 
 /** A mark made this long ago cannot belong to the turn that just ended. */
@@ -23,11 +24,11 @@ export const OUTCOME_WINDOW_MS = 6 * 3_600_000;
 
 export function saveOutcome(db: Database.Database, input: {
   conversationId: string; turnId: string | null; outcome: Outcome; nickMessage: string | null; question: string | null; recommendedAnswer: string | null; decisionId: string | null; attachments: OutcomeAttachment[];
-  nextAction?: string | null; dueAt?: string | null; doneWhen?: string | null; waitingOn?: 'outside' | null;
+  nextAction?: string | null; dueAt?: string | null; doneWhen?: string | null; waitingOn?: 'outside' | null; promiseIds?: string[];
 }, nowMs: number): number {
   return Number(db.prepare(
-    'INSERT INTO james_turn_outcomes (conversation_id, turn_id, outcome, nick_message, question, recommended_answer, decision_id, attachments_json, created_at, next_action, due_at, done_when, waiting_on) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-  ).run(input.conversationId, input.turnId, input.outcome, input.nickMessage, input.question, input.recommendedAnswer, input.decisionId, JSON.stringify(input.attachments), iso(nowMs), input.nextAction ?? null, input.dueAt ?? null, input.doneWhen ?? null, input.waitingOn ?? null).lastInsertRowid);
+    'INSERT INTO james_turn_outcomes (conversation_id, turn_id, outcome, nick_message, question, recommended_answer, decision_id, attachments_json, created_at, next_action, due_at, done_when, waiting_on, promises_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  ).run(input.conversationId, input.turnId, input.outcome, input.nickMessage, input.question, input.recommendedAnswer, input.decisionId, JSON.stringify(input.attachments), iso(nowMs), input.nextAction ?? null, input.dueAt ?? null, input.doneWhen ?? null, input.waitingOn ?? null, JSON.stringify(input.promiseIds ?? [])).lastInsertRowid);
 }
 
 /** The last mark made in the turn that just ended. Every open mark in the chat is used up, so none leaks into a later turn. */
@@ -67,6 +68,13 @@ export function linkedPaths(markdown: string): OutcomeAttachment[] {
 
 /** What every turn in a James thread is told, so its last message is marked. */
 export function jamesThreadNote(db: Database.Database, conversationId: string): string | null {
+  const note = standingNote(db, conversationId);
+  const promises = openPromises(db, conversationId);
+  if (!promises.length) return note;
+  return [note, `Open promises here. When one is done, call mark_james_update with its id in promise_ids, a ready-to-send nick_message and its files in attachments; the work cannot be finished before that:\n${promises.map((p) => `- ${p.id}: ${p.deliverable}${p.due_at ? ` (due ${p.due_at})` : ''}`).join('\n')}`].filter(Boolean).join('\n\n');
+}
+
+function standingNote(db: Database.Database, conversationId: string): string | null {
   const row = db.prepare(
     `SELECT t.started_by FROM james_threads t JOIN conversations c ON c.id = t.conversation_id
       WHERE t.conversation_id = ? AND c.channel <> 'automation' AND c.side_chat_of IS NULL

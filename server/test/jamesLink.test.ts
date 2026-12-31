@@ -62,6 +62,8 @@ beforeAll(async () => {
   db = new Database(':memory:');
   db.pragma('foreign_keys = ON');
   migrate(db, MIGRATIONS);
+  // Stall timers have their own suite (jamesFollowThrough.test.ts); these fixtures leave threads unanswered on purpose.
+  db.exec("CREATE TRIGGER no_stalls AFTER INSERT ON james_threads BEGIN UPDATE james_threads SET work_owner = 'james' WHERE conversation_id = NEW.conversation_id; END");
   db.prepare("INSERT INTO users (id, email, display_name, role) VALUES (1, 'owner@example.com', 'Owner', 'owner')").run();
   addConversation(A, 'James REM costs');
   addDoc(A, 'user', 'From James for Nick (Oct 12): load REM costs', '2026-10-12T14:00:00Z');

@@ -3,6 +3,7 @@ import { decisionBrief } from '../brockRelay/relay.js';
 import type { Decision } from '../bots/service.js';
 import { excerpt, iso } from './registry.js';
 import type { OutcomeRow } from './outcomes.js';
+import { listPromises } from './followThrough.js';
 
 /**
  * The one record of work per real conversation, and James's agenda over it
@@ -119,7 +120,8 @@ export function workView(t: WorkRow) {
 type AgendaThread = WorkRow & { conversation_id: string; title: string | null; started_by: string; followed: number; turn: number; last_activity: string };
 
 /** Only what needs James now. Acked items stay away until they change or their time is up. */
-export function agenda(db: Database.Database, nowMs: number, api: string) {
+export const AGENDA_PAGE = 20;
+export function agenda(db: Database.Database, nowMs: number, api: string, page: { limit?: number; offset?: number; reason?: string } = {}) {
   const now = iso(nowMs);
   const acked = new Set((db.prepare('SELECT item_id FROM james_agenda_acks WHERE until > ?').all(now) as { item_id: string }[]).map((r) => r.item_id));
   const items: Array<Record<string, unknown> & { id: string; rank: number; due_at: string | null }> = [];
@@ -168,10 +170,22 @@ export function agenda(db: Database.Database, nowMs: number, api: string) {
       state: k.status, next_action: k.status_line, due_at: k.due_at, act: k.bot ? [post(`/bots/${encodeURIComponent(k.bot)}/message`, { text: `<ask about the task "${k.title}">` })] : [],
     });
   }
+  for (const p of listPromises(db, ['ready'])) {
+    items.push({
+      id: `promise:${p.id}:${p.ready_at}`, rank: -1, reason: 'promise_ready', promise_id: p.id, thread_id: p.conversation_id, title: p.deliverable, state: p.state, due_at: p.due_at,
+      nick_handoff: p.message, attachments: (JSON.parse(p.attachments_json) as { path: string; label: string | null }[]).map((f) => ({ label: f.label, url: `${api}/threads/${p.conversation_id}/files?path=${encodeURIComponent(f.path)}` })),
+      act: [post(`/promises/${p.id}/delivered`, { message_id: '<the id of the message you sent>' })],
+    });
+  }
   const open = items.filter((i) => !acked.has(i.id)).sort((a, b) => a.rank - b.rank || String(a.due_at ?? '9').localeCompare(String(b.due_at ?? '9')));
+  const wanted = page.reason ? open.filter((i) => i.reason === page.reason) : open;
+  const from = page.offset ?? 0;
+  const shown = wanted.slice(from, from + (page.limit ?? AGENDA_PAGE));
+  const by_reason: Record<string, number> = {};
+  for (const i of open) by_reason[String(i.reason)] = (by_reason[String(i.reason)] ?? 0) + 1;
   return {
-    as_of: now, total: open.length, acked: items.length - open.length,
-    items: open.map(({ rank: _rank, ...item }) => ({ ...item, ack: post('/agenda/ack', { item_id: item.id, hours: 24 }) })),
+    as_of: now, total: wanted.length, by_reason, next_offset: from + shown.length < wanted.length ? from + shown.length : null, acked: items.length - open.length,
+    items: shown.map(({ rank: _rank, ...item }) => ({ ...item, ack: post('/agenda/ack', { item_id: item.id, hours: 24 }) })),
     backlog: backlog(db, nowMs),
   };
 }

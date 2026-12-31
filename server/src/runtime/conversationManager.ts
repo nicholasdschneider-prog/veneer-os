@@ -2527,6 +2527,11 @@ export function createConversationManager({
         conv.id,
       ).lastInsertRowid);
     }
+    // A message means the chat is wanted again; archived chats are skipped by the queue, so work sent there would wait forever.
+    if (conv.archived) {
+      db.prepare('UPDATE conversations SET archived = 0 WHERE id = ?').run(conv.id);
+      conv = { ...conv, archived: 0 };
+    }
     entry.queue.push({ id: messageId, prompt: text, actorUserId, ...(origin ? { origin } : {}) });
     emitQueue(conv.id);
     void runNext(conv);

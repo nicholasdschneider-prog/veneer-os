@@ -17,6 +17,8 @@ import type { Outcome } from './outcomes.js';
  *                       a thread he started;
  *   update              a reply in a thread he started that the bot did not mark
  *                       and that has work pending: pushed, never hidden;
+ *   promise_ready       something promised to Nick is ready to send, and once more if it was not delivered;
+ *   overdue             work James or Nick asked for stalled and the bot did not fix it after a nudge;
  *   failure             something broke (approved action blocked, Brock relay
  *                       down, an unknown system notice) — always urgent;
  *   notify              a notify_james a human in that chat directed;
@@ -35,7 +37,7 @@ import type { Outcome } from './outcomes.js';
  * 2026-12-23). Other items past the cap stay pending for the next POST.
  */
 
-export const PUSH_KINDS = ['decision_for_nick', 'decision_closed', 'question_for_james', 'final_result', 'update', 'failure', 'notify', 'routine_alert', 'test'] as const;
+export const PUSH_KINDS = ['decision_for_nick', 'decision_closed', 'question_for_james', 'final_result', 'update', 'promise_ready', 'overdue', 'failure', 'notify', 'routine_alert', 'test'] as const;
 export type PushKind = (typeof PUSH_KINDS)[number];
 export const INBOX_KINDS = [
   'progress', 'build_ack', 'nick_thread', 'wake_chain_stopped', 'approved_action_stuck', 'status_check',
@@ -57,12 +59,16 @@ export const FAST_COALESCE_MS = 60_000;
 
 /** Thread replies and card events neither wait for the batch window nor count toward the daily cap. */
 export const capExempt = (e: { reason: string; kind: string | null }) =>
-  e.reason === 'reply' || e.kind === 'decision_for_nick' || e.kind === 'decision_closed';
+  e.reason === 'reply' || e.kind === 'promise_ready' || e.kind === 'decision_for_nick' || e.kind === 'decision_closed';
 /** One routine alert per problem in this long, unless it turns urgent. */
 export const REPORT_CASE_MS = 7 * 24 * 3_600_000;
 export const DEDUPE_MS = 24 * 3_600_000;
 /** Nick worked in the chat this recently: an approved-action stall is not news to him. */
 export const NICK_ACTIVE_MS = 2 * 3_600_000;
+
+/** Overdue work and reminders wait for the day: nothing between 9 PM and 8 AM ET. */
+export const heldOvernight = (e: { kind: string | null; urgent: number; detail_json: string }, etHour: number) =>
+  e.urgent !== 1 && (etHour >= 21 || etHour < 8) && (e.kind === 'overdue' || (e.kind === 'promise_ready' && (JSON.parse(e.detail_json) as { reminder?: boolean }).reminder === true));
 
 export type GateResult =
   | { push: true; kind: PushKind; urgent: boolean; dedupeKey: string; dedupeMs?: number; why: string }
@@ -80,6 +86,8 @@ export type GateEvent =
     /** What the bot marked in this turn, if it did. */
     outcome?: Outcome | null;
     decisionId?: string | null;
+    /** Promises this message makes ready. */
+    promiseIds?: string[];
   }
   | { source: 'system'; conversationId: string; systemKind: string; data?: Record<string, unknown>; text: string }
   | { source: 'notify'; conversationId: string; urgent: boolean; idempotencyKey: string }
@@ -166,6 +174,7 @@ export function pushEligibility(db: Database.Database, event: GateEvent, nowMs: 
 
   // A reply in a thread James started, follows, or the answer to his own message.
   const text = normalize(event.text);
+  if (event.promiseIds?.length) return push('promise_ready', 'something promised is ready to send', sha(`promise|${event.promiseIds.join(',')}|${text}`));
   switch (event.outcome) {
     case 'finished': return push('final_result', 'the bot marked this finished', sha(`result|${id}|${text}`));
     case 'needs_james': return push('question_for_james', 'the bot marked this as needing James', sha(`question|${id}|${text}`));

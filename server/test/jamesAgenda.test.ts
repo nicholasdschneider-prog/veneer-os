@@ -110,7 +110,7 @@ describe('the work record', () => {
 describe('GET /agenda', () => {
   it('is empty when nothing needs James', async () => {
     setWork(db, J, { work_state: 'working', next_action: 'x', due_at: at(clock + H) }, 'bot', clock);
-    expect(await api('GET', '/agenda')).toMatchObject({ http: 200, total: 0, items: [], backlog: { background_chats: 2 } });
+    expect(await api('GET', '/agenda')).toMatchObject({ http: 200, total: 0, items: [], by_reason: {}, next_offset: null, backlog: { background_chats: 2 } });
   });
   it('gives a needs-Nick question one ready message, and an ack holds until it changes', async () => {
     const t = begin(J);

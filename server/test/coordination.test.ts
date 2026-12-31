@@ -232,6 +232,28 @@ describe('coordination scheduler', () => {
   });
 });
 
+it('reopens an archived coordination chat when a bot messages it, and runs the message', async () => {
+  const run = vi.fn((_spec: TurnSpec) => ({ kill: () => {}, done: Promise.resolve({ outcome: 'completed' as const }) }));
+  const manager = createConversationManager({
+    db,
+    adapters: { claude: { historySource: 'database', readTranscript: async () => [], runTurn: run } as unknown as ProviderAdapter },
+    resolveWorkspace: () => ({ workspaceDir: '/tmp', assistantSlug: 'assistant', elevated: false }),
+    log: { warn: () => {}, error: () => {} },
+  });
+  const { lane } = ensureCoordination(db, row('grant'), row('clara'));
+  db.prepare('UPDATE conversations SET archived=1 WHERE id=?').run(lane.conversation_id);
+  const origin = { kind: 'agent' as const, from: 'Grant', to: 'Clara', sourceConversationId: 'grant' };
+  // The same pair still gets the same chat, not a second one.
+  expect(ensureCoordination(db, row('grant'), row('clara')).lane.conversation_id).toBe(lane.conversation_id);
+  manager.queueMessage(row(lane.conversation_id), 'Are you there?', 1, origin, 'reopen-1');
+  expect(row(lane.conversation_id).archived).toBe(0);
+  await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+  // A repeat of a message already delivered is not a reason to reopen.
+  db.prepare('UPDATE conversations SET archived=1 WHERE id=?').run(lane.conversation_id);
+  expect(manager.queueMessage(row(lane.conversation_id), 'Are you there?', 1, origin, 'reopen-1').disposition).toBe('duplicate');
+  expect(row(lane.conversation_id).archived).toBe(1);
+});
+
 it('routes authenticated bot messages and replies to workers while human steering remains unchanged', async () => {
   let identity: {
     email: string;

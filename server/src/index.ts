@@ -33,6 +33,7 @@ import { ensureFileSyncBackfill, syncConversationFiles } from './files/generated
 import { createApiRouter } from './routes/api.js';
 import { createComposioWebhookRouter } from './routes/composioWebhook.js';
 import { startJamesLink } from './jamesLink/index.js';
+import { startBackgroundCleanup } from './conversations/backgroundCleanup.js';
 import { withGatewayIdentity } from './jamesLink/ui/identity.js';
 import { startBrockRelay } from './brockRelay/index.js';
 import { startRestartNotices } from './ops/restartNotices.js';
@@ -223,6 +224,7 @@ const stopBotWorkflows = startBotWorkflows(ctx);
 // One API router serves the web app and James's owner gateway (/api/james/ui).
 const apiRouter = createApiRouter(ctx);
 const jamesLink = startJamesLink(ctx, apiRouter);
+const backgroundCleanup = startBackgroundCleanup(db, (message) => console.log(message));
 const brockRelay = startBrockRelay(ctx);
 const restartNotices = startRestartNotices(ctx);
 app.get('/healthz', async (_req, res) => {
@@ -364,6 +366,7 @@ const shutdown = createShutdown({
     codexUsage.shutdown();
     stopBotWorkflows();
     jamesLink.stop();
+    backgroundCleanup.stop();
     brockRelay.stop();
     restartNotices.stop();
     doppler.stop();

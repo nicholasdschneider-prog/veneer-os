@@ -10,8 +10,9 @@ import { pruneIdempotency } from './idempotency.js';
 import { classifyCheckTurn, openDecisions, threadContext, type CheckInfo, type CheckTurn } from './checks.js';
 import { ApprovedActions, type ApprovedActionInput } from './approvedActions.js';
 import { linkedPaths, nickCard, saveOutcome, takeOutcome, type Outcome, type OutcomeAttachment } from './outcomes.js';
+import { addPromise, getPromise, openPromises, readyPromise, sweepStalls } from './followThrough.js';
 import { hardNext, workEnded, workStarted, workView } from './work.js';
-import { capExempt, COALESCE_MS, DAILY_PUSH_CAP, FAST_COALESCE_MS, isDuplicate, pushEligibility, sha, type GateEvent, type GateResult, type ReportCategory } from './pushGate.js';
+import { capExempt, COALESCE_MS, DAILY_PUSH_CAP, FAST_COALESCE_MS, heldOvernight, isDuplicate, pushEligibility, sha, type GateEvent, type GateResult, type ReportCategory } from './pushGate.js';
 import { syncDecisionCards, type CardEvent } from './decisionCards.js';
 import { decisionBrief } from '../brockRelay/relay.js';
 import type { Decision } from '../bots/service.js';
@@ -57,6 +58,8 @@ const NEXT_STEP: Record<string, string> = {
   question_for_james: 'Answer with reply. Take it to Nick only if it is a decision, money or policy.',
   final_result: 'Read the result. Close the thread if nothing is left, or reply with the next step.',
   update: 'The bot did not mark this message. Act only if it asks for you or Nick; the work continues on its own.',
+  promise_ready: 'Send nick_handoff.message to Nick with its attachments now, then call record_delivered on each promise.',
+  overdue: 'Reply with direction, or set a new due time with POST /threads/{id}/work. Take it to Nick only if it needs a decision, money or policy.',
   failure: 'Check that a fix is underway; reply with direction if it is not.',
 };
 /** Most recent lines per inbox kind in the digest email. */
@@ -235,10 +238,11 @@ export class JamesLink {
         const forJames = isJamesThread(stamped.thread) || answersJames;
         const mark = takeOutcome(this.db, conversationId, event.turnId, this.deps.now());
         workEnded(this.db, conversationId, mark, this.deps.now());
-        if (!forJames) { if (check) this.closeStatusOnlyRun(conversationId, check, false); return; }
+        const promiseIds = JSON.parse(mark?.promises_json ?? '[]') as string[];
+        if (!forJames && !promiseIds.length) { if (check) this.closeStatusOnlyRun(conversationId, check, false); return; }
         const gate = pushEligibility(this.db, {
           source: 'reply', conversationId, thread: stamped.thread, answersJames, asked: stamped.asked, check: check?.kind ?? false, text: last.markdown,
-          outcome: mark?.outcome ?? null, decisionId: mark?.decision_id ?? null,
+          outcome: mark?.outcome ?? null, decisionId: mark?.decision_id ?? null, promiseIds,
         }, this.deps.now());
         if (mark) this.applyOutcome(conversationId, mark.outcome);
         const attachments = [...JSON.parse(mark?.attachments_json ?? '[]') as OutcomeAttachment[], ...linkedPaths(last.markdown)];
@@ -247,6 +251,7 @@ export class JamesLink {
           ...(mark ? { outcome_marked: mark.outcome, nick_message: mark.nick_message, question: mark.question, recommended_answer: mark.recommended_answer } : {}),
           ...(mark?.outcome === 'needs_nick' && mark.decision_id ? { needs_nick: [mark.decision_id], decision_version: this.cardVersion(mark.decision_id) } : {}),
           ...(attachments.length ? { attachments } : {}),
+          ...(promiseIds.length ? { promise_ids: promiseIds } : {}),
           ...(check ? { check: { kind: check.kind, key: check.key, name: check.name, task_id: check.task_id, run_id: check.run_id } } : {}),
         }, gate);
         if (check) this.closeStatusOnlyRun(conversationId, check, verdict.push);
@@ -270,7 +275,7 @@ export class JamesLink {
   }
 
   /** mark_james_update: the bot says where a James thread stands before its final message. */
-  async markUpdate(input: { conversationId: string; executionConversationId?: string; outcome: Outcome; nickMessage?: string; question?: string; recommendedAnswer?: string; decisionId?: string; attachments?: { path: string; label?: string }[]; nextAction?: string; dueAt?: string; doneWhen?: string; waitingOn?: 'outside' }) {
+  async markUpdate(input: { conversationId: string; executionConversationId?: string; outcome: Outcome; nickMessage?: string; question?: string; recommendedAnswer?: string; decisionId?: string; attachments?: { path: string; label?: string }[]; nextAction?: string; dueAt?: string; doneWhen?: string; waitingOn?: 'outside'; promiseIds?: string[]; promise?: { deliverable: string; dueAt?: string } }) {
     const { conversationId } = input;
     const thread = getThread(this.db, conversationId);
     if (!thread || (input.executionConversationId && input.executionConversationId !== conversationId)) {
@@ -278,12 +283,21 @@ export class JamesLink {
     }
     const meta = this.turnMeta.get(conversationId);
     const forJames = isJamesThread(thread) || !!meta?.james;
-    if (thread.background || (!forJames && isRegisteredBotChat(this.db, conversationId))) {
+    const promiseIds = [...new Set(input.promiseIds ?? [])];
+    const pending = openPromises(this.db, conversationId);
+    if (thread.background || (!forJames && !promiseIds.length && isRegisteredBotChat(this.db, conversationId))) {
       return { ok: false as const, status: 403, error: 'not_a_james_thread', detail: 'James neither started nor follows this chat and did not start this turn; just reply as usual.' };
     }
     if (input.dueAt && Date.parse(input.dueAt) < this.deps.now()) return { ok: false as const, status: 400, error: 'due_in_the_past', detail: `due_at is before now (${iso(this.deps.now())}).` };
     if (input.outcome === 'still_working' && !input.nextAction && !hardNext(this.db, conversationId, this.deps.now()) && !isRegisteredBotChat(this.db, conversationId)) {
       return { ok: false as const, status: 409, error: 'next_action_required', detail: 'Nothing is scheduled or queued here, so say what happens next: next_action (one plain sentence) and due_at. If nothing is left to do, the outcome is finished.' };
+    }
+    const unknown = promiseIds.find((id) => { const p = getPromise(this.db, id); return p?.conversation_id !== conversationId || !['pending', 'ready'].includes(p.state); });
+    if (unknown) return { ok: false as const, status: 404, error: 'promise_not_found', detail: `${unknown} is not an open promise in this chat.` };
+    if (promiseIds.length && !input.nickMessage) return { ok: false as const, status: 409, error: 'nick_message_required', detail: 'A ready promise needs nick_message, one message James can send as it is, and its files in attachments.' };
+    const left = pending.filter((p) => !promiseIds.includes(p.id));
+    if (input.outcome === 'finished' && (left.length || input.promise)) {
+      return { ok: false as const, status: 409, error: 'promise_open', detail: left.length ? `Not finished: still promised: ${left.map((p) => `${p.id} (${p.deliverable})`).join('; ')}. Include it in promise_ids with nick_message and attachments, or mark still_working.` : 'A new promise cannot be made in a finished update; mark still_working.' };
     }
     let decisionId: string | null = null;
     if (input.outcome === 'needs_nick' && !this.db.prepare('SELECT 1 FROM bot_registrations WHERE conversation_id = ? AND active = 1').get(conversationId)) {
@@ -303,10 +317,12 @@ export class JamesLink {
       attachments.push({ path: file.path, label: file.label ?? null });
     }
     saveOutcome(this.db, { conversationId, turnId: meta?.turnId ?? null, outcome: input.outcome, nickMessage: input.nickMessage ?? null, question: input.question ?? null, recommendedAnswer: input.recommendedAnswer ?? null, decisionId, attachments,
-      nextAction: input.nextAction ?? null, dueAt: input.dueAt ? iso(Date.parse(input.dueAt)) : null, doneWhen: input.doneWhen ?? null, waitingOn: input.waitingOn ?? null }, this.deps.now());
+      nextAction: input.nextAction ?? null, dueAt: input.dueAt ? iso(Date.parse(input.dueAt)) : null, doneWhen: input.doneWhen ?? null, waitingOn: input.waitingOn ?? null, promiseIds }, this.deps.now());
+    for (const id of promiseIds) readyPromise(this.db, id, input.nickMessage!, attachments, this.deps.now());
+    const promised = input.promise ? addPromise(this.db, { conversationId, deliverable: input.promise.deliverable, dueAt: input.promise.dueAt, by: 'bot' }, this.deps.now()) : null;
     return {
-      ok: true as const, outcome: input.outcome, decision_id: decisionId, attachments: attachments.length,
-      next: !forJames ? 'Recorded. Write your final message now; nothing is pushed.' : input.outcome === 'still_working' ? 'Recorded. James is not pushed for your next message.' : 'Recorded. Write your final message now; it is pushed to James with this outcome.',
+      ok: true as const, outcome: input.outcome, decision_id: decisionId, attachments: attachments.length, ...(promised ? { promise_id: promised.id } : {}), ...(promiseIds.length ? { promises_ready: promiseIds } : {}),
+      next: promiseIds.length ? 'Recorded. Write your final message now; James is pushed that the promise is ready to send.' : !forJames ? 'Recorded. Write your final message now; nothing is pushed.' : input.outcome === 'still_working' ? 'Recorded. James is not pushed for your next message.' : 'Recorded. Write your final message now; it is pushed to James with this outcome.',
     };
   }
 
@@ -407,7 +423,7 @@ export class JamesLink {
   }
 
   // ── James's actions ───────────────────────────────────────────────────────
-  async postReply(idOrPrefix: string, expectedTurn: number | undefined, text: string, via = 'james_api', approvedAction?: ApprovedActionInput | null, steer = false) {
+  async postReply(idOrPrefix: string, expectedTurn: number | undefined, text: string, via = 'james_api', approvedAction?: ApprovedActionInput | null, steer = false, promise?: { deliverable: string; due_at?: string }) {
     const id = resolveThreadId(this.db, idOrPrefix);
     const thread = id ? getThread(this.db, id) : undefined;
     if (!id || !thread) return { ok: false as const, status: 404, error: 'thread_not_found' };
@@ -441,17 +457,19 @@ export class JamesLink {
       })();
       return { ok: false as const, status: 400, error: 'not_a_bot', detail: 'approved_action is tracked only for an active registered bot\'s chat.', current_turn: stamped.turn - 1 };
     }
-    const body = (message: string) => `${JAMES_MARKER} · thread ${id} · turn ${stamped.turn}]\nFrom James (direct, no Nick relay): ${message}${tracked ? this.approved.footer(tracked.row) : ''}`;
+    const body = (message: string) => `${JAMES_MARKER} · thread ${id} · turn ${stamped.turn}]\nFrom James (direct, no Nick relay): ${message}${promised ? `\n\n[Promise ${promised.id}: James promised Nick "${promised.deliverable}"${promised.due_at ? `, due ${promised.due_at}` : ''}. When it is done, call mark_james_update with promise_ids ["${promised.id}"], a ready-to-send nick_message and the files in attachments.]` : ''}${tracked ? this.approved.footer(tracked.row) : ''}`;
+    const promised = promise ? addPromise(this.db, { conversationId: id, deliverable: promise.deliverable, dueAt: promise.due_at, by: 'james' }, this.deps.now()) : null;
     const approved = tracked ? { id: tracked.row.id, state: tracked.row.state, created: tracked.created, detected: tracked.row.detected === 1, next_check_at: tracked.row.next_check_at } : null;
     try {
       this.db.prepare('UPDATE james_threads SET james_pending_since = ?, james_answer_turn_id = NULL WHERE conversation_id = ?')
         .run(iso(this.deps.now()), id);
       const message = body(this.deliverable(text, stamped.turn));
       const posted = await (steer && this.deps.steerToChat ? this.deps.steerToChat(id, message) : this.deps.postToChat(id, message));
-      return { ok: true as const, thread_id: id, turn: stamped.turn, thread: this.summary(getThread(this.db, id)!), disposition: posted.disposition ?? 'posted', ...(approved ? { approved_action: approved } : {}) };
+      return { ok: true as const, thread_id: id, turn: stamped.turn, thread: this.summary(getThread(this.db, id)!), disposition: posted.disposition ?? 'posted', ...(promised ? { promise_id: promised.id } : {}), ...(approved ? { approved_action: approved } : {}) };
     } catch (err) {
       // Undo the stamp so James can retry at the same turn.
       if (tracked?.created) this.approved.discard(tracked.row.id);
+      if (promised) this.db.prepare('DELETE FROM james_promises WHERE id = ?').run(promised.id);
       this.db.transaction(() => {
         this.db.prepare('DELETE FROM james_thread_messages WHERE conversation_id = ? AND source_ref = ?').run(id, ref);
         this.db.prepare('UPDATE james_threads SET turn = turn - 1 WHERE conversation_id = ? AND turn = ?').run(id, stamped.turn);
@@ -469,7 +487,7 @@ export class JamesLink {
   }
 
   /** Start a new thread under James's name; he follows it for pushes. */
-  async createThread(input: { projectId: string; folderId?: string | null; title: string; text: string; doneWhen?: string; dueAt?: string }) {
+  async createThread(input: { projectId: string; folderId?: string | null; title: string; text: string; doneWhen?: string; dueAt?: string; promise?: { deliverable: string; due_at?: string } }) {
     let id: string;
     try {
       id = createJamesConversation(this.db, { projectId: input.projectId, folderId: input.folderId, title: input.title });
@@ -482,7 +500,7 @@ export class JamesLink {
     this.db.prepare(
       "UPDATE james_threads SET started_by = 'james', started_by_source = 'james', followed = 1, quiet_pushed_at = NULL WHERE conversation_id = ?",
     ).run(id);
-    const posted = await this.postReply(id, 0, input.text);
+    const posted = await this.postReply(id, 0, input.text, 'james_api', null, false, input.promise);
     if (!posted.ok) return posted;
     this.db.prepare('UPDATE james_threads SET done_when = ?, due_at = COALESCE(?, due_at) WHERE conversation_id = ?').run(input.doneWhen ?? null, input.dueAt ? iso(Date.parse(input.dueAt)) : null, id);
     return { ...posted, thread: this.summary(getThread(this.db, id)!), status_code: 201 as const };
@@ -573,6 +591,13 @@ export class JamesLink {
     this.queueQuietThreads(now);
     await this.autoArchive(now);
     await this.approved.sweep().catch((err: Error) => this.log(`approved-action sweep failed: ${err.message}`));
+    try {
+      sweepStalls(this.db, now, {
+        push: (id, kind, dedupe, detail) => {
+          this.enqueueGated(id, 'notify', null, { author: 'veneer', ...detail }, { push: true, kind, urgent: false, dedupeKey: sha(dedupe), why: kind === 'overdue' ? 'stalled, and a nudge did not fix it' : 'ready for 30 minutes and not recorded as delivered' });
+        },
+      });
+    } catch (err) { this.log(`stall sweep failed: ${(err as Error).message}`); }
     if (this.ticks % 60 === 1) pruneIdempotency(this.db, now);
     if (this.ticks % 2 === 1) await this.pollEmailCommands().catch((err: Error) => this.log(`email poll failed: ${err.message}`));
     this.syncCards();
@@ -950,9 +975,20 @@ export class JamesLink {
     this.db.transaction(() => { for (const id of ids) update.run(kind, why, id); })();
   }
 
+  /** A stall the bot fixed, or a promise already delivered, is not news. */
+  private settled(e: EventRow): string | null {
+    const detail = JSON.parse(e.detail_json) as { promise_ids?: string[]; task?: { id: string; due_at: string } };
+    if (e.kind === 'promise_ready' && detail.promise_ids?.length && detail.promise_ids.every((id) => getPromise(this.db, id)?.state !== 'ready')) return 'the promise was already delivered or cancelled';
+    if (e.kind !== 'overdue') return null;
+    if (detail.task) return this.db.prepare("SELECT 1 FROM bot_tasks WHERE id = ? AND due_at = ? AND status IN ('up_next', 'working')").get(detail.task.id, detail.task.due_at) ? null : 'the task moved on';
+    return this.db.prepare('SELECT 1 FROM james_threads WHERE conversation_id = ? AND last_activity > ?').get(e.conversation_id, e.created_at) ? 'the thread moved on' : null;
+  }
+
   /** A pending item that no longer needs James: the decision was answered, or he already replied in the thread. */
   private staleReason(e: EventRow): string | null {
     if (!e.conversation_id) return null;
+    const settled = this.settled(e);
+    if (settled) return settled;
     const detail = JSON.parse(e.detail_json) as { needs_nick?: string[] };
     if (e.kind === 'decision_for_nick' && detail.needs_nick?.length) {
       const open = detail.needs_nick.filter((id) => this.db.prepare("SELECT 1 FROM bot_decisions WHERE id = ? AND state = 'needs_input'").get(id));
@@ -1022,6 +1058,8 @@ export class JamesLink {
       if (why) this.toInbox([e.id], 'stale', why);
     }
     pending = this.db.prepare('SELECT * FROM james_push_events WHERE push_id IS NULL ORDER BY id').all() as EventRow[];
+    const hour = etClock(now).hour;
+    pending = pending.filter((e) => !heldOvernight(e, hour));
     if (!pending.length) return;
     const test = pending.some((e) => e.reason === 'test');
     const urgent = test || options.force || pending.some((e) => e.urgent === 1);
@@ -1085,7 +1123,7 @@ export class JamesLink {
     const detail = JSON.parse(e.detail_json) as Record<string, unknown> & {
       excerpt?: string; text?: string; needs_nick?: string[]; decision_event?: string; outcome?: Record<string, unknown>; system?: string; data?: Record<string, unknown>; gate_why?: string;
       urgent_for_nick?: string; check?: Record<string, unknown>; routine?: Record<string, unknown>; category?: string;
-      outcome_marked?: Outcome; nick_message?: string | null; question?: string | null; recommended_answer?: string | null; attachments?: OutcomeAttachment[]; earlier_updates?: { event_id: number; turn: number | null; kind: string }[];
+      outcome_marked?: Outcome; nick_message?: string | null; question?: string | null; recommended_answer?: string | null; attachments?: OutcomeAttachment[]; earlier_updates?: { event_id: number; turn: number | null; kind: string }[]; promise_ids?: string[]; reminder?: boolean; stalled?: string; task?: Record<string, unknown>;
     };
     const whole = e.reason === 'reply' ? this.ledgerText(e.conversation_id, e.turn) : null;
     const thread = e.conversation_id ? getThread(this.db, e.conversation_id) : undefined;
@@ -1110,6 +1148,10 @@ export class JamesLink {
       /** One message ready for Nick, or null when nothing here is for him. */
       nick_handoff: null as { message: string; question: string | null; recommended_answer: string | null; attachments: Array<{ name: string; url: string }>; record_answer: Record<string, unknown> | null } | null,
       next_step: NEXT_STEP[e.kind ?? ''] ?? null,
+      promises: [] as Array<{ id: string; deliverable: string; promised_to: string; record_delivered: Record<string, unknown> }>,
+      reminder: detail.reminder === true,
+      work: thread && thread.background !== 1 ? workView(thread) : null,
+      task: detail.task ?? null,
       turn: e.turn,
       system: detail.system ?? null,
       data: detail.data ?? null,
@@ -1188,7 +1230,14 @@ export class JamesLink {
     } else if (detail.nick_message) {
       base.nick_handoff = { message: detail.nick_message, question: null, recommended_answer: null, attachments: base.attachments, record_answer: null };
     }
-    if (base.nick_handoff && e.kind !== 'decision_for_nick') base.next_step = 'Send nick_handoff.message to Nick with its attachments.';
+    if (detail.promise_ids?.length && thread) {
+      const rows = detail.promise_ids.flatMap((id) => getPromise(this.db, id) ?? []);
+      base.promises = rows.map((p) => ({ id: p.id, deliverable: p.deliverable, promised_to: p.promised_to, record_delivered: { method: 'POST', url: `${origin}/api/james/promises/${p.id}/delivered`, body_template: { message_id: '<the id of the message you sent>', nick_reply: '<optional: his reply>' } } }));
+      const files = this.attachmentLinks(thread.conversation_id, [...(detail.attachments ?? []), ...rows.flatMap((p) => JSON.parse(p.attachments_json) as OutcomeAttachment[])]);
+      base.attachments = files;
+      base.nick_handoff = { message: rows.map((p) => p.message).filter((m, i, all) => m && all.indexOf(m) === i).join('\n\n'), question: null, recommended_answer: null, attachments: files, record_answer: null };
+    }
+    if (base.nick_handoff && e.kind !== 'decision_for_nick' && e.kind !== 'promise_ready') base.next_step = 'Send nick_handoff.message to Nick with its attachments.';
     return base;
   }
 

@@ -428,6 +428,8 @@ const TOOLS: ToolDef[] = [
         due_at: { type: 'string', description: 'When the next step is due, ISO time with its zone, for example 2027-01-02T10:00:00-05:00. Default: the next wake-up, else 24 hours.' },
         done_when: { type: 'string', description: 'What finished means for this work, when it is not already recorded.' },
         waiting_on: { type: 'string', enum: ['outside'], description: 'With still_working: a vendor, customer or other outside party must act.' },
+        promise_ids: { type: 'array', items: { type: 'string' }, maxItems: 10, description: 'Open promises (p-…) this message fulfils. Needs nick_message, and attachments when files were promised. James is pushed to send it to Nick and it is chased until he records it.' },
+        promise: { type: 'object', properties: { deliverable: { type: 'string' }, due_at: { type: 'string' } }, required: ['deliverable'], description: 'With still_working: something you now promise Nick or James for later, for example the mockup images at go-live.' },
         decision_id: { type: 'string', description: 'For needs_nick from a registered bot: the open card. Omit when this chat has exactly one.' },
         attachments: {
           type: 'array', maxItems: 20, description: 'Files James or Nick should get.',
@@ -1458,7 +1460,7 @@ async function callTool(
     if (name === 'mark_james_update') {
       const result = await callApi('/api/james-notify/mark', {
         method: 'POST',
-        body: JSON.stringify(Object.fromEntries(['outcome', 'nick_message', 'question', 'recommended_answer', 'decision_id', 'attachments', 'next_action', 'due_at', 'done_when', 'waiting_on'].filter((key) => args[key] !== undefined).map((key) => [key, args[key]]))),
+        body: JSON.stringify(Object.fromEntries(['outcome', 'nick_message', 'question', 'recommended_answer', 'decision_id', 'attachments', 'next_action', 'due_at', 'done_when', 'waiting_on', 'promise_ids', 'promise'].filter((key) => args[key] !== undefined).map((key) => [key, args[key]]))),
       });
       return { content: [{ type: 'text', text: JSON.stringify(result) }] };
     }

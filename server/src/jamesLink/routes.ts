@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type Database from 'better-sqlite3';
 import { getThread, listThreads, resolveThreadId, threadMessages, setFollowed, STARTED_BY, THREAD_STATUSES } from './registry.js';
 import type { JamesLink } from './service.js';
+import { cancelPromise, addPromise, deliverPromise, listPromises, type PromiseRow } from './followThrough.js';
 import { ackAgenda, agenda, DEFAULT_DUE_MS, setWork, WORK_STATES, type WorkRow } from './work.js';
 import { createProjectFolder, deleteProjectFolder, FOLDER_NAME_MAX, FolderError, renameProjectFolder } from '../conversations/folders.js';
 import { JAMES_API_DOCS } from './docs.js';
@@ -90,7 +91,12 @@ const ApprovedActionBody = z.object({
   order_ref: z.string().trim().min(1).max(64).optional(),
   ticket_ref: z.string().trim().min(1).max(64).optional(),
 }).strict();
-const ReplyBody = z.object({ expected_turn: z.number().int().min(0), text: z.string().trim().min(1), approved_action: ApprovedActionBody.optional(), steer: z.boolean().optional() });
+/** Something James promised Nick, kept on the thread until it is delivered. */
+const PromiseBody = z.object({ deliverable: z.string().trim().min(3).max(300), due_at: z.string().datetime({ offset: true }).optional() });
+const DeliveredBody = z.object({ message_id: z.string().trim().min(1).max(300).optional(), nick_reply: z.string().trim().min(1).max(4_000).optional() }).refine((b) => b.message_id || b.nick_reply);
+const AgendaQuery = z.object({ limit: z.coerce.number().int().min(1).max(100).optional(), offset: z.coerce.number().int().min(0).optional(), reason: z.enum(['promise_ready', 'needs_nick', 'needs_james', 'overdue', 'finished']).optional() });
+const promiseView = ({ attachments_json, conversation_id, ...p }: PromiseRow) => ({ ...p, thread_id: conversation_id, attachments: (JSON.parse(attachments_json) as unknown[]).length });
+const ReplyBody = z.object({ expected_turn: z.number().int().min(0), text: z.string().trim().min(1), approved_action: ApprovedActionBody.optional(), steer: z.boolean().optional(), promise: PromiseBody.optional() });
 const ApprovedListQuery = z.object({
   state: z.string().optional(),
   thread_id: z.string().optional(),
@@ -113,6 +119,7 @@ const NewThreadBody = z.object({
   text: z.string().trim().min(1),
   done_when: z.string().trim().min(1).max(500).optional(),
   due_at: DueAt.optional(),
+  promise: PromiseBody.optional(),
 });
 const WorkBody = z.object({
   state: z.enum(WORK_STATES).optional(), owner: z.enum(['veneer', 'james', 'nick']).optional(), next_action: z.string().trim().min(1).max(300).optional(),
@@ -212,7 +219,7 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
         : { ok: false, error: 'project_id, title and text are required; done_when and due_at (ISO time with zone) are optional' });
       return;
     }
-    void link.createThread({ projectId: body.data.project_id, folderId: body.data.folder_id, title: body.data.title, text: body.data.text, doneWhen: body.data.done_when, dueAt: body.data.due_at }).then((result) => {
+    void link.createThread({ projectId: body.data.project_id, folderId: body.data.folder_id, title: body.data.title, text: body.data.text, doneWhen: body.data.done_when, dueAt: body.data.due_at, promise: body.data.promise }).then((result) => {
       if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
       const { status_code, ...rest } = result;
       res.status(status_code).json(rest);
@@ -220,7 +227,36 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
   });
 
   /** What needs James now, in one cheap read, and the two backlog numbers. */
-  router.get('/agenda', (_req, res) => { res.json({ ok: true, ...agenda(db, link.nowMs(), link.apiBase()) }); });
+  router.get('/agenda', (req, res) => {
+    const query = AgendaQuery.safeParse(req.query);
+    if (!query.success) { res.status(400).json({ ok: false, error: 'limit (1-100, default 20), offset and reason (promise_ready, needs_nick, needs_james, overdue, finished) are optional' }); return; }
+    res.json({ ok: true, ...agenda(db, link.nowMs(), link.apiBase(), query.data) });
+  });
+  router.get('/promises', (req, res) => {
+    const states = String(req.query.state ?? 'pending,ready').split(',').map((v) => v.trim()).filter(Boolean);
+    if (!states.length || states.some((v) => !['pending', 'ready', 'delivered', 'confirmed', 'cancelled'].includes(v))) { res.status(400).json({ ok: false, error: 'state must be pending, ready, delivered, confirmed or cancelled (comma list)' }); return; }
+    res.json({ ok: true, promises: listPromises(db, states).map(promiseView) });
+  });
+  router.post('/threads/:id/promises', (req, res) => {
+    const body = PromiseBody.safeParse(req.body);
+    const id = resolveThreadId(db, req.params.id);
+    if (!body.success) { res.status(400).json({ ok: false, error: 'deliverable is required; due_at (ISO time with zone) is optional' }); return; }
+    if (!id || !getThread(db, id)) { res.status(404).json({ ok: false, error: 'thread_not_found' }); return; }
+    if (getThread(db, id)!.conversation_archived) { res.status(409).json({ ok: false, error: 'thread_archived' }); return; }
+    res.status(201).json({ ok: true, promise: promiseView(addPromise(db, { conversationId: id, deliverable: body.data.deliverable, dueAt: body.data.due_at, by: 'james' }, link.nowMs())) });
+  });
+  router.post('/promises/:id/delivered', (req, res) => {
+    const body = DeliveredBody.safeParse(req.body);
+    if (!body.success) { res.status(400).json({ ok: false, error: 'message_id (the message you sent Nick) or nick_reply is required' }); return; }
+    const result = deliverPromise(db, req.params.id, { messageId: body.data.message_id, nickReply: body.data.nick_reply }, link.nowMs());
+    if ('error' in result) { res.status(result.error === 'promise_not_found' ? 404 : 409).json({ ok: false, error: result.error }); return; }
+    res.json({ ok: true, promise: promiseView(result) });
+  });
+  router.post('/promises/:id/cancel', (req, res) => {
+    const row = cancelPromise(db, req.params.id, String((req.body as { reason?: unknown } | undefined)?.reason ?? '').slice(0, 500), link.nowMs());
+    if (!row) { res.status(404).json({ ok: false, error: 'promise_not_found' }); return; }
+    res.json({ ok: true, promise: promiseView(row) });
+  });
   router.post('/agenda/ack', (req, res) => {
     const body = AckBody.safeParse(req.body);
     if (!body.success) { res.status(400).json({ ok: false, error: 'item_id is required; hours (1-336, default 24) and note are optional' }); return; }
@@ -315,7 +351,7 @@ export function createJamesRouter(db: Database.Database, link: JamesLink, getSec
   router.post('/threads/:id/reply', (req, res) => {
     const body = ReplyBody.safeParse(req.body);
     if (!body.success) { res.status(400).json({ ok: false, error: 'expected_turn (integer) and text are required; approved_action {approval_quote, action?, order_ref?, ticket_ref?} is optional' }); return; }
-    void link.postReply(req.params.id, body.data.expected_turn, body.data.text, 'james_api', body.data.approved_action, body.data.steer).then((result) => {
+    void link.postReply(req.params.id, body.data.expected_turn, body.data.text, 'james_api', body.data.approved_action, body.data.steer, body.data.promise).then((result) => {
       if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
       res.json(result);
     }).catch((err: Error) => res.status(500).json({ ok: false, error: err.message }));

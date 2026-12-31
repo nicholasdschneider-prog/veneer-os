@@ -37,6 +37,8 @@ const MarkBody = z.object({
   due_at: z.string().datetime({ offset: true }).optional(),
   done_when: z.string().trim().min(1).max(500).optional(),
   waiting_on: z.enum(['outside']).optional(),
+  promise_ids: z.array(z.string().trim().min(3).max(40)).max(10).optional(),
+  promise: z.object({ deliverable: z.string().trim().min(3).max(300), due_at: z.string().datetime({ offset: true }).optional() }).optional(),
 });
 
 export function createJamesNotifyRouter(getLink: () => JamesLink | null) {
@@ -85,6 +87,7 @@ export function createJamesNotifyRouter(getLink: () => JamesLink | null) {
       conversationId: req.agentConversationId!, executionConversationId: req.agentExecutionConversationId,
       outcome: body.data.outcome, nickMessage: body.data.nick_message, question: body.data.question, recommendedAnswer: body.data.recommended_answer, decisionId: body.data.decision_id, attachments: body.data.attachments,
       nextAction: body.data.next_action, dueAt: body.data.due_at, doneWhen: body.data.done_when, waitingOn: body.data.waiting_on,
+      promiseIds: body.data.promise_ids, promise: body.data.promise ? { deliverable: body.data.promise.deliverable, dueAt: body.data.promise.due_at } : undefined,
     }).then((result) => {
       if (!result.ok) { const { status, ...rest } = result; res.status(status).json(rest); return; }
       res.json(result);
