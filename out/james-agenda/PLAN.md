@@ -40,3 +40,6 @@
 
 ## Progress
 - 2026-12-31 Step 1 finding: ordinary James-started threads cannot raise decision cards (cards need a bot registration). So needs_nick there carries question + recommended_answer in the mark; the card rule applies to registered bots only. Step 2's "waiting_on=nick requires a card" must follow the same rule.
+- 2026-12-31 2:02 PM ET Step 1 = f2b8cda, pushed and built (migration 0216). All suites passed. NOT LIVE yet: needs web + runner restart. Restart job build1500 (web only) holds the single restart slot; its restart will load this build on web. After it finishes, arm:
+  node scripts/restart-once.mjs --id=build1503-step1 --chat=011d3039-1ed0-4d1c-b838-09254e42308c --approval="Nick, 2026-12-31 1:42 PM ET via James (thread 011d3039 turn 9): approved both phases; restarts when bots are idle" --wait-minutes=720 --delay-seconds=45 --detach veneer-pro veneer-pro-runner   (drop veneer-pro if web already runs f2b8cda)
+- Live check for step 1: migration 0216 in the migrations table; 0 rows where conversations.archived and james_threads.status disagree; GET /api/james/docs version 16; GET /threads?background=0 total equals counts.sh real; then report in thread 011d3039. Do not start step 2's deploy before that.
