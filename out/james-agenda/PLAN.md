@@ -65,3 +65,4 @@
 - **Step 5 LIVE 4:56 PM ET Dec 31** (ce8c93d). First look at 5:00 PM read the queue without error and ran (first_run); a skip has not been seen yet. All five steps are live.
 - **Task review finished:** untouched 392 -> 2. 211 closed with proof, the rest kept with a next step and date; 284 tasks open. 12 approved or promised things customers never got: OWED-TO-CUSTOMERS-20261231.md, each with a FOR RUBY note. Old kept tasks have a date but no stall timer (requested_by is empty), so watch the weekly untouched number.
 - Open: Nick's answer on JOBS-WORTH-SLOWING-20261231.md (AutoShip overnight, stalled orders check). Measure January 7 against 8,652M.
+- **5:15 PM ET Dec 31:** Lippert free check skipped its first unchanged run (skips = 1, no error). OrderOps gaps from the 12-owed audit went to ERVP chat 321e693c, build #1509 (James turn 21); it reports to James itself.
